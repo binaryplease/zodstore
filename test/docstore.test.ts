@@ -1314,6 +1314,116 @@ describe("a nested patch merges, and a nested undefined is not supplied (F049, #
     expect(profiles.get("u1")?.profile.name).toBe("x");
     expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
   });
+
+  // The audit of this change (NST20656, finding 1): a merge into an object whose
+  // keys are caller data could only add keys, so a revocation was ignored. Those
+  // objects are replaced wholesale, as they were before the deep merge.
+  test("a record is replaced wholesale, so a patch revokes a key", () => {
+    const store = createStore();
+    const accounts = store.collection(
+      "accounts",
+      z.object({ id: z.string(), permissions: z.record(z.string(), z.boolean()).default({}) }),
+    );
+    accounts.insert({ id: "u1", permissions: { admin: true, read: true } });
+    accounts.update("u1", { permissions: { read: true } });
+    expect(accounts.get("u1")?.permissions).toEqual({ read: true });
+  });
+
+  test("a passthrough or catchall object is replaced wholesale, on both peer majors", () => {
+    const store = createStore();
+    const articles = store.collection(
+      "articles",
+      z.object({
+        id: z.string(),
+        meta: z.object({ tag: z.string().default("") }).passthrough().default({ tag: "" }),
+        extra: z.object({ tag: z.string().default("") }).catchall(z.string()).default({ tag: "" }),
+      }),
+    );
+    articles.insert({
+      id: "a",
+      meta: { tag: "t", secretToken: "s1" },
+      extra: { tag: "t", secretToken: "s1" },
+    });
+    articles.update("a", { meta: { tag: "t2" }, extra: { tag: "t2" } });
+    expect(articles.get("a")?.meta).toEqual({ tag: "t2" });
+    expect(articles.get("a")?.extra).toEqual({ tag: "t2" });
+
+    // The library's types come from the Zod 4 copy, so a Zod 3 schema is passed
+    // through a cast, as the other older-major tests in this file do.
+    const legacySchema = zodThree.object({
+      id: zodThree.string(),
+      meta: zodThree
+        .object({ tag: zodThree.string().default("") })
+        .passthrough()
+        .default({ tag: "" }),
+    });
+    const legacy = store.collection(
+      "legacy_articles",
+      legacySchema as unknown as z.ZodType,
+    ) as unknown as {
+      insert(input: zodThree.input<typeof legacySchema>): unknown;
+      update(id: string, patch: { meta: { tag: string } }): unknown;
+      get(id: string): zodThree.output<typeof legacySchema> | null;
+    };
+    legacy.insert({ id: "a", meta: { tag: "t", secretToken: "s1" } });
+    legacy.update("a", { meta: { tag: "t2" } });
+    expect(legacy.get("a")?.meta).toEqual({ tag: "t2" });
+  });
+
+  test("a union is replaced wholesale, so a variant change leaves nothing of the old one", () => {
+    const store = createStore();
+    const looseRoles = store.collection(
+      "loose_roles",
+      z.object({
+        id: z.string(),
+        role: z
+          .union([
+            z.object({ kind: z.literal("admin"), scopes: z.array(z.string()) }).passthrough(),
+            z.object({ kind: z.literal("user") }).passthrough(),
+          ])
+          .default({ kind: "user" }),
+      }),
+      { enforceDefaults: false },
+    );
+    looseRoles.insert({ id: "u1", role: { kind: "admin", scopes: ["all"] } });
+    looseRoles.update("u1", { role: { kind: "user" } });
+    expect(looseRoles.get("u1")?.role).toEqual({ kind: "user" });
+
+    const strictRoles = store.collection(
+      "strict_roles",
+      z.object({
+        id: z.string(),
+        role: z
+          .discriminatedUnion("kind", [
+            z.object({ kind: z.literal("admin"), scopes: z.array(z.string()) }).strict(),
+            z.object({ kind: z.literal("user") }).strict(),
+          ])
+          .default({ kind: "user" }),
+      }),
+      { enforceDefaults: false },
+    );
+    strictRoles.insert({ id: "u1", role: { kind: "admin", scopes: ["all"] } });
+    // A merge kept `scopes` and the strict variant refused it; a replacement fits.
+    strictRoles.update("u1", { role: { kind: "user" } });
+    expect(strictRoles.get("u1")?.role).toEqual({ kind: "user" });
+  });
+
+  test("a .strict() object is closed and still merges key by key", () => {
+    const store = createStore();
+    const settings = store.collection(
+      "settings",
+      z.object({
+        id: z.string(),
+        display: z
+          .object({ theme: z.string().default("light"), density: z.string().default("normal") })
+          .strict()
+          .default({ theme: "light", density: "normal" }),
+      }),
+    );
+    settings.insert({ id: "s1", display: { theme: "dark", density: "compact" } });
+    settings.update("s1", { display: { theme: "solarized" } });
+    expect(settings.get("s1")?.display).toEqual({ theme: "solarized", density: "compact" });
+  });
 });
 
 describe("populate — batched join", () => {
@@ -1641,7 +1751,7 @@ describe("an open backfills declared defaults (F041, #4)", () => {
     });
   });
 
-  test("a reopen on the same connection skips the scan; the next connection fills what it skipped", () => {
+  test("a reopen on the same connection does not backfill a cached path again; the next connection does", () => {
     withTemporaryDirectory((path) => {
       const store = createStore({ path });
       store.collection("people", PeopleVersion2).insert({ id: "p_1" });
@@ -1652,7 +1762,8 @@ describe("an open backfills declared defaults (F041, #4)", () => {
       );
       const changesBeforeReopen = readTotalChanges(store);
       const reopened = store.collection("people", PeopleVersion2);
-      // The binding cached `$.role`, so the reopen read nothing and wrote nothing.
+      // The binding cached `$.role`, so the reopen wrote nothing, and p_late — a
+      // row any backfill of `$.role` would fill — still lacks the key.
       expect(readTotalChanges(store)).toBe(changesBeforeReopen);
       expect(readStoredDocument(store, "people", "p_late")).toEqual({ id: "p_late", name: "" });
       expect(reopened.count({ role: "member" })).toBe(1);

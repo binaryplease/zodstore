@@ -39,8 +39,10 @@ diffing trees (F008). Releases from `0.4.2` on are published to npm as
   Four effects are visible to a caller:
 
   - Opening a collection takes the write lock, once per batch of 1,000 rows,
-    when stored rows lack a declared key. An open that finds no such row takes
-    no lock.
+    when stored rows lack a declared key. An open takes no lock only when no row
+    lacks one. A row the backfill leaves unchanged (a parent stored as `null`, a
+    row that does not parse, a default that does not read back) still lacks the
+    key, so every open on a new connection takes the lock for it again.
   - A function default, such as `.default(() => crypto.randomUUID())` or
     `.default(() => new Date())`, is called once per row at backfill and its
     value is stored. Before, every read of a row that lacked the key produced a
@@ -59,13 +61,18 @@ diffing trees (F008). Releases from `0.4.2` on are published to npm as
   { name, bio: undefined } })` replaced the stored `profile` and reset `bio` to
   its default ([#12](https://github.com/binaryplease/zodstore/issues/12)).
 
-  `update` now merges plain objects deeply into the stored document and skips
-  `undefined` at every depth. Arrays are replaced wholesale, an explicit `null`
-  still sets `null`, and the merged document still goes through
-  `schema.parse`. This also changes the result for a nested key the patch omits
-  entirely: `update(id, { profile: { name } })` used to reset every other member
-  of `profile` to its default, and now keeps their stored values. Use
-  `replace` for the wholesale form.
+  `update` now merges a nested plain object into the stored one wherever the
+  schema declares that field as a closed object, and skips `undefined` at every
+  depth. Arrays are replaced wholesale, an explicit `null` still sets `null`,
+  and the merged document still goes through `schema.parse`. This also changes
+  the result for a nested key the patch omits entirely: `update(id, { profile:
+  { name } })` used to reset every other member of `profile` to its default,
+  and now keeps their stored values. Use `replace` for the wholesale form.
+
+  A `z.record()`, a `.passthrough()` or `.catchall()` object, a union and an
+  intersection are still replaced wholesale, as before. Their keys are caller
+  data, so a merge could only add keys and `update(id, { permissions: { read:
+  true } })` could never revoke a stored `admin: true`.
 
 ## 0.5.0 — 2026-09-17
 

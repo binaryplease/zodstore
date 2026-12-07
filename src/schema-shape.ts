@@ -77,6 +77,8 @@ interface SchemaDefinition {
   rest?: unknown;
   /** The schema an object's undeclared keys are parsed against — `.catchall()`. */
   catchall?: unknown;
+  /** Zod 3's policy for undeclared object keys: `strip`, `strict` or `passthrough`. */
+  unknownKeys?: unknown;
 }
 
 /** A schema's definition object, or `undefined` for anything that is not one. */
@@ -310,6 +312,42 @@ export function readDeclaredFieldNames(schema: unknown, depth = 0): string[] {
 
   const inner = innerDeclaredSchema(schema);
   return inner === undefined ? [] : readDeclaredFieldNames(inner, depth + 1);
+}
+
+/**
+ * The fields of a schema that is one **closed** object, or `undefined` for
+ * anything else. `update` merges a nested patch key by key only into such an
+ * object (#12), and replaces every other value wholesale.
+ *
+ * Closed means the stored key set is the schema's declared fields and nothing
+ * else. An object that keeps undeclared keys — `.passthrough()` (`.loose()`) or
+ * a `.catchall()` — is not closed: its extra keys are caller data, and a merge
+ * could only ever add to them, so a patch could never remove one. A record, a
+ * union and an intersection are not one closed object either. Zod 4 marks the
+ * difference with `catchall` (absent, or `never` for `.strict()`); Zod 3 gives
+ * every object a `ZodNever` catchall and keeps the policy in `unknownKeys`.
+ *
+ * The wrappers followed are the ones `readObjectShape` follows, through
+ * `innerDeclaredSchema`, so `.default()`, `.nullable()` and `z.lazy()` do not
+ * hide a closed object.
+ */
+export function readClosedObjectShape(
+  schema: unknown,
+  depth = 0,
+): Record<string, z.ZodType> | undefined {
+  if (depth >= MAX_WRAPPER_DEPTH) return undefined;
+  const definition = readDefinition(schema);
+  const shape = (schema as { shape?: Record<string, z.ZodType> } | undefined)?.shape;
+  if (typeof shape === "object" && shape !== null) {
+    if (definition?.unknownKeys === "passthrough") return undefined;
+    const catchall = readDefinition(definition?.catchall);
+    if (catchall === undefined) return shape;
+    const catchallTag = schemaTag(catchall);
+    return catchallTag === "never" || catchallTag === "ZodNever" ? shape : undefined;
+  }
+  if (compositeBranches(definition) !== undefined) return undefined;
+  const inner = innerDeclaredSchema(schema);
+  return inner === undefined ? undefined : readClosedObjectShape(inner, depth + 1);
 }
 
 /**

@@ -564,7 +564,9 @@ What that costs and changes:
 - **The write lock.** An open probes for rows that lack a declared key without taking a
   lock. When it finds some, it reads and rewrites them by `id` in batches of 1,000, each in
   its own `BEGIN IMMEDIATE` transaction, so the open waits for the write lock once per
-  batch and fails after `busyTimeoutMs` like any other write.
+  batch and fails after `busyTimeoutMs` like any other write. A row the backfill leaves
+  unchanged (the cases listed above) still lacks the key, so every open on a new
+  connection finds it and takes the lock again.
 - **A function default is fixed once per row.** `.default(() => crypto.randomUUID())` or
   `.default(() => new Date())` is called once for each row the backfill fills, and every
   later read returns that stored value. Before the backfill, every read of such a row
@@ -754,10 +756,13 @@ transaction, so it holds the write lock across both statements. A second connect
 racing the same row waits out its `busyTimeoutMs` and then fails loudly — it never has
 its committed change silently overwritten. `replace` takes the write lock the same way.
 
-**A patch merges deeply.** A plain object in the patch merges into the stored object at
-the same key, at every depth, so a nested member the patch does not name keeps its stored
-value. An array is replaced wholesale, never merged element by element, and any other
-value replaces the stored one:
+**A patch merges deeply into declared objects.** A plain object in the patch merges into
+the stored object at the same key, at every depth, where the schema declares that field as
+a closed object, so a nested member the patch does not name keeps its stored value. A
+`z.record()`, a `.passthrough()` or `.catchall()` object, a union and an intersection are
+replaced wholesale: their keys are caller data, and replacing them is how a patch removes
+one, such as a revoked permission. An array is replaced wholesale too, never merged element
+by element, and any other value replaces the stored one:
 
 ```ts
 // stored: { id: "u1", profile: { name: "Ada", bio: "mathematician", tags: ["a", "b"] } }

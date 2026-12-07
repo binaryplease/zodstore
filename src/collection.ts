@@ -14,6 +14,7 @@ import {
   type ContainedSchema,
   hasDeclaredDefault,
   MAX_WRAPPER_DEPTH,
+  readClosedObjectShape,
   readContainedSchemas,
   readDeclaredFieldNames,
   readDefaultedFieldPaths,
@@ -170,9 +171,12 @@ export interface Collection<TInput, TDocument> {
    * may not change the id field.
    *
    * A plain object in the patch merges into the stored object at the same key,
-   * at every depth: `{ profile: { name } }` changes `profile.name` and keeps
-   * every other stored member of `profile`. An array is replaced wholesale, and
-   * any other value replaces the stored one.
+   * at every depth, where the schema declares that field as a closed object:
+   * `{ profile: { name } }` changes `profile.name` and keeps every other stored
+   * member of `profile`. A `z.record()`, a `.passthrough()` or `.catchall()`
+   * object, a union and an intersection are replaced wholesale, so a patch can
+   * remove one of their keys. An array is replaced wholesale too, and any other
+   * value replaces the stored one.
    *
    * A key whose value is `undefined` is **not supplied**, at every depth, and
    * leaves the stored value untouched, so building a patch from optional inputs
@@ -1346,29 +1350,40 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  *   the stored value as it is. Assigning it would let `JSON.stringify` drop the
  *   key and the field's `.default(...)` refill it on the next parse, so the
  *   stored value would be gone with no error.
- * - A plain object merges into the stored value at the same key when that is a
- *   plain object too, by the same rules. A nested key the patch omits keeps its
- *   stored value, exactly as a top-level one does.
- * - Anything else replaces the stored value: an array is replaced wholesale,
- *   never merged element by element; `null` sets `null`; a plain object over a
- *   stored value that is absent, `null` or not an object is written with its
- *   `undefined` keys dropped.
+ * - A plain object merges into the stored value at the same key, by the same
+ *   rules, when the schema declares that field as one **closed** object
+ *   (`readClosedObjectShape`). A nested key the patch omits keeps its stored
+ *   value, exactly as a top-level one does.
+ * - Anything else replaces the stored value. That covers an array, `null`, and
+ *   an object whose key set is caller data: a `z.record()`, a `.passthrough()`
+ *   or `.catchall()` object, a union and an intersection. Merging one of those
+ *   could only add keys, so `update(id, { permissions: { read: true } })` could
+ *   never revoke a stored `admin: true`. Replacing them is how a patch removes a
+ *   key, and it is what `update` did for them before the deep merge.
+ * - A plain object over a closed field whose stored value is absent, `null` or
+ *   not an object is written with its `undefined` keys dropped.
  *
- * Returns a new document and mutates neither argument. The result still goes
- * through `schema.parse`, so a partial subtree is valid only because every
- * member it omits is either stored or defaulted.
+ * The top level always merges, whatever the collection's schema: that is
+ * F023's rule for the document itself. Returns a new document and mutates
+ * neither argument. The result still goes through `schema.parse`, so a partial
+ * subtree is valid only because every member it omits is either stored or
+ * defaulted.
  */
 function mergePatch(
   stored: Record<string, unknown>,
   patch: Record<string, unknown>,
+  shape: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
   const merged: Record<string, unknown> = { ...stored };
   for (const [key, patchValue] of Object.entries(patch)) {
     if (patchValue === undefined) continue;
+    const fieldSchema = shape === undefined ? undefined : readOwnProperty(shape, key);
+    const fieldShape = fieldSchema === undefined ? undefined : readClosedObjectShape(fieldSchema);
     const storedValue = readOwnProperty(stored, key);
-    const mergedValue = isPlainObject(patchValue)
-      ? mergePatch(isPlainObject(storedValue) ? storedValue : {}, patchValue)
-      : patchValue;
+    const mergedValue =
+      isPlainObject(patchValue) && fieldShape !== undefined
+        ? mergePatch(isPlainObject(storedValue) ? storedValue : {}, patchValue, fieldShape)
+        : patchValue;
     writeOwnProperty(merged, key, mergedValue);
   }
   return merged;
@@ -1534,18 +1549,30 @@ function backfillDeclaredDefaults(
  * here: a `unique` index over a field added with a fixed default accepts the old
  * rows while they lack the key (SQLite treats each missing value as distinct),
  * and refuses the second row the backfill gives that same default.
+ *
+ * `dropFailure` is the error of a `DROP INDEX` that failed during that cleanup,
+ * or `null`. The message then says the index may still be in the file.
  */
-function describeBackfillFailure(collectionName: string, error: unknown): Error {
+function describeBackfillFailure(
+  collectionName: string,
+  error: unknown,
+  dropFailure: unknown,
+): Error {
   const detail = error instanceof Error ? error.message : String(error);
   const uniqueHint = detail.includes("UNIQUE constraint failed")
     ? ` A unique index covers a field whose declared default the backfill would ` +
       `write into two or more rows. Declare that index non-unique, give the field a ` +
       `default that differs per row, or write distinct values into those rows first.`
     : "";
+  const indexOutcome =
+    dropFailure === null
+      ? `the indexes this open created were dropped`
+      : `dropping the indexes this open created failed too, so they may still be in ` +
+        `the file (drop: ${dropFailure instanceof Error ? dropFailure.message : String(dropFailure)})`;
   return new Error(
     `collection("${collectionName}"): writing declared defaults into stored rows that ` +
       `lack their keys failed, so the open was rolled back: the failing batch wrote ` +
-      `nothing, and the indexes this open created were dropped. Earlier batches stay ` +
+      `nothing, and ${indexOutcome}. Earlier batches stay ` +
       `written; each wrote only the values its rows already read as.${uniqueHint} ` +
       `(SQLite: ${detail})`,
     { cause: error },
@@ -1693,10 +1720,18 @@ function openResolvedCollection<TSchema extends z.ZodType>(
     // Roll the open back: an index this open created goes again, so a failed
     // open leaves the indexes as it found them. The superseded indexes have not
     // been dropped yet (below), so this never removes the only copy of one.
+    // A drop that fails too — on `SQLITE_BUSY`, the lock the backfill could not
+    // get either — must not replace the backfill's error, so it is attached to it.
+    let dropFailure: unknown = null;
     for (const index of resolvedOptions.indexes) {
-      if (index.create) database.run(`DROP INDEX IF EXISTS "${databaseName}"."${index.name}"`);
+      if (!index.create) continue;
+      try {
+        database.run(`DROP INDEX IF EXISTS "${databaseName}"."${index.name}"`);
+      } catch (failure) {
+        dropFailure = failure;
+      }
     }
-    throw describeBackfillFailure(name, error);
+    throw describeBackfillFailure(name, error, dropFailure);
   }
 
   // Dropped only after the replacement exists and the backfill has succeeded: a
@@ -2076,6 +2111,10 @@ function openResolvedCollection<TSchema extends z.ZodType>(
   // front (BEGIN IMMEDIATE) rather than on first write, so the race cannot be
   // lost during a lock upgrade either; a contending writer waits out its
   // busy_timeout and then fails loudly instead of disappearing.
+  // The fields the document declares, which `mergePatch` reads to decide where a
+  // nested patch merges. Read once per collection, because the schema is fixed.
+  const documentReading = readObjectShape(schema);
+  const documentShape = documentReading.kind === "declared" ? documentReading.shape : undefined;
   const runUpdate = database.transaction(
     (id: string, patch: Partial<TInput>): TDocument | null => {
       const row = getStatement.get(id) as { doc: string } | null;
@@ -2084,7 +2123,11 @@ function openResolvedCollection<TSchema extends z.ZodType>(
       // of a read: parsed output is `z.output`, feeding it back as `z.input`
       // re-applies every transform the schema carries. The merge is deep and
       // skips `undefined` at every depth; `mergePatch` states the rule.
-      const merged = mergePatch(readStoredJson(id, row.doc), patch as Record<string, unknown>);
+      const merged = mergePatch(
+        readStoredJson(id, row.doc),
+        patch as Record<string, unknown>,
+        documentShape,
+      );
       const parsed = schema.parse(merged) as Record<string, unknown>;
       if (readId(parsed) !== id) {
         throw new Error(`update("${id}"): a patch must not change the id field "${idField}"`);
