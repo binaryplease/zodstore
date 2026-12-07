@@ -16,6 +16,7 @@ import {
   MAX_WRAPPER_DEPTH,
   readContainedSchemas,
   readDeclaredFieldNames,
+  readDefaultedFieldPaths,
   readObjectShape,
 } from "./schema-shape.ts";
 import type {
@@ -164,16 +165,21 @@ export interface Collection<TInput, TDocument> {
   count(where?: Where<TDocument>): number;
 
   /**
-   * Shallow-merge a patch into an existing document, re-validate, and store it.
+   * Deep-merge a patch into an existing document, re-validate, and store it.
    * Returns the updated document, or `null` if the id does not exist. The patch
    * may not change the id field.
    *
-   * A key whose value is `undefined` is **not supplied** and leaves the stored
-   * value untouched, so building a patch from optional inputs cannot erase a
-   * field it never mentioned. That holds for a `ref()` foreign key too: an
-   * `undefined` there keeps the stored reference rather than failing the parse.
-   * To *clear* a field, name the value you want: `{ note: null }` on a nullable
-   * field, or the empty value the schema takes.
+   * A plain object in the patch merges into the stored object at the same key,
+   * at every depth: `{ profile: { name } }` changes `profile.name` and keeps
+   * every other stored member of `profile`. An array is replaced wholesale, and
+   * any other value replaces the stored one.
+   *
+   * A key whose value is `undefined` is **not supplied**, at every depth, and
+   * leaves the stored value untouched, so building a patch from optional inputs
+   * cannot erase a field it never mentioned. That holds for a `ref()` foreign
+   * key too: an `undefined` there keeps the stored reference rather than
+   * failing the parse. To *clear* a field, name the value you want:
+   * `{ note: null }` on a nullable field, or the empty value the schema takes.
    *
    * `replace()` is the wholesale form, where an omitted field does take its
    * schema default — and under `{ enforceDefaults: false }` it is the only way
@@ -281,6 +287,19 @@ export interface TableBinding {
   idField: string;
   /** The name as first typed, so the throw can name both spellings. */
   openedAs: string;
+  /**
+   * The JSON paths (`$.role`, `$.profile.bio`) whose declared defaults an open
+   * on this connection has already backfilled into the table's rows (#4). A
+   * reopen whose defaulted paths are all in this set skips the scan. Each open
+   * adds its paths, so this set grows where `idField` and `openedAs` stay as the
+   * first open wrote them.
+   *
+   * It is an in-process cache and nothing more: it is not written to the file,
+   * and a row written after the scan by a handle on an older schema is not seen
+   * by a reopen on this connection. The next connection that opens the table
+   * starts with an empty set and scans.
+   */
+  backfilledPaths: Set<string>;
 }
 
 // Hung off the `Database` instance rather than off a store closure, so
@@ -343,12 +362,25 @@ function assertTableBinding(
   }
 }
 
-/** Record what a table is open with. The first open of a table wins. */
+/** The binding a table is open with on this connection, if any open recorded one. */
+function readTableBinding(
+  database: Database,
+  databaseName: string,
+  name: string,
+): TableBinding | undefined {
+  return TABLE_BINDINGS.get(database)?.get(tableBindingKey(databaseName, name));
+}
+
+/**
+ * Record what a table is open with. The first open of a table wins for
+ * `idField` and `openedAs`; `backfilledPaths` is added to on every open.
+ */
 function recordTableBinding(
   database: Database,
   databaseName: string,
   name: string,
   idField: string,
+  backfilledPaths: Iterable<string>,
 ): void {
   let bindings = TABLE_BINDINGS.get(database);
   if (bindings === undefined) {
@@ -356,7 +388,12 @@ function recordTableBinding(
     TABLE_BINDINGS.set(database, bindings);
   }
   const key = tableBindingKey(databaseName, name);
-  if (!bindings.has(key)) bindings.set(key, { idField, openedAs: name });
+  let binding = bindings.get(key);
+  if (binding === undefined) {
+    binding = { idField, openedAs: name, backfilledPaths: new Set() };
+    bindings.set(key, binding);
+  }
+  for (const path of backfilledPaths) binding.backfilledPaths.add(path);
 }
 
 /** Check and record in one step, for a caller that runs no statements between. */
@@ -365,9 +402,10 @@ function bindTable(
   databaseName: string,
   name: string,
   idField: string,
+  backfilledPaths: Iterable<string>,
 ): void {
   assertTableBinding(database, databaseName, name, idField);
-  recordTableBinding(database, databaseName, name, idField);
+  recordTableBinding(database, databaseName, name, idField, backfilledPaths);
 }
 
 /**
@@ -516,7 +554,13 @@ export function importTableBindings(
   bindings: readonly TableBinding[],
 ): void {
   for (const binding of bindings) {
-    bindTable(database, databaseName, binding.openedAs, binding.idField);
+    bindTable(
+      database,
+      databaseName,
+      binding.openedAs,
+      binding.idField,
+      binding.backfilledPaths,
+    );
   }
 }
 
@@ -1231,6 +1275,283 @@ function assertDeclaredFieldDefaults(
   }
 }
 
+/** Rows one backfill transaction reads, and at most rewrites. */
+const BACKFILL_BATCH_SIZE = 1_000;
+
+/** One declared default the backfill writes into rows that lack its key. */
+interface BackfillPath {
+  /** The SQLite JSON path, `$.profile.bio`. Bound as a parameter, never spliced. */
+  readonly jsonPath: string;
+  /** The same path as field names, for reading and writing a parsed document. */
+  readonly segments: readonly string[];
+}
+
+/**
+ * The declared defaults a collection backfills, as JSON paths (#4).
+ *
+ * A path is kept only when every segment is a plain identifier. That is the
+ * charset a where-clause field path accepts (`FIELD_PATH_PATTERN` in
+ * `src/query.ts`), so a field outside it cannot be filtered or sorted on, and
+ * the backfill exists to make filters and sorts agree with reads. It also keeps
+ * the path text free of quoting: `$.` followed by dotted identifiers is the
+ * whole syntax this produces.
+ *
+ * The top-level id field is left out even if it declares a default. Every row
+ * stores it, because a write refuses a document without one, and a default
+ * written into a row that lacked it would disagree with the row's primary key.
+ */
+function readBackfillPaths(schema: z.ZodType, idField: string): BackfillPath[] {
+  const paths: BackfillPath[] = [];
+  for (const segments of readDefaultedFieldPaths(schema)) {
+    if (segments.length === 1 && segments[0] === idField) continue;
+    if (!segments.every((segment) => IDENTIFIER_PATTERN.test(segment))) continue;
+    paths.push({ jsonPath: `$.${segments.join(".")}`, segments });
+  }
+  return paths;
+}
+
+/** Read an own property, so a key such as `__proto__` never reaches the prototype. */
+function readOwnProperty(record: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+/**
+ * Set an own property. Plain assignment of a key named `__proto__` replaces the
+ * object's prototype instead of adding a key, and both the backfill and the
+ * deep merge in `update` write keys that come from stored or caller data.
+ */
+function writeOwnProperty(record: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(record, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+/**
+ * Whether a value is an object literal or `JSON.parse` output, as opposed to an
+ * array, a `Date` or another class instance. Only these merge key by key.
+ */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false;
+  const prototype = Object.getPrototypeOf(value) as unknown;
+  return prototype === Object.prototype || prototype === null;
+}
+
+/**
+ * Merge an `update` patch into a stored document, deeply (F023, F049 — #12).
+ *
+ * - A key holding `undefined` is **not supplied**, at every depth, and leaves
+ *   the stored value as it is. Assigning it would let `JSON.stringify` drop the
+ *   key and the field's `.default(...)` refill it on the next parse, so the
+ *   stored value would be gone with no error.
+ * - A plain object merges into the stored value at the same key when that is a
+ *   plain object too, by the same rules. A nested key the patch omits keeps its
+ *   stored value, exactly as a top-level one does.
+ * - Anything else replaces the stored value: an array is replaced wholesale,
+ *   never merged element by element; `null` sets `null`; a plain object over a
+ *   stored value that is absent, `null` or not an object is written with its
+ *   `undefined` keys dropped.
+ *
+ * Returns a new document and mutates neither argument. The result still goes
+ * through `schema.parse`, so a partial subtree is valid only because every
+ * member it omits is either stored or defaulted.
+ */
+function mergePatch(
+  stored: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...stored };
+  for (const [key, patchValue] of Object.entries(patch)) {
+    if (patchValue === undefined) continue;
+    const storedValue = readOwnProperty(stored, key);
+    const mergedValue = isPlainObject(patchValue)
+      ? mergePatch(isPlainObject(storedValue) ? storedValue : {}, patchValue)
+      : patchValue;
+    writeOwnProperty(merged, key, mergedValue);
+  }
+  return merged;
+}
+
+/** The value at a path of a parsed document, or `undefined` where the path stops. */
+function readPathValue(document: unknown, segments: readonly string[]): unknown {
+  let current = document;
+  for (const segment of segments) {
+    if (!isRecord(current)) return undefined;
+    current = readOwnProperty(current, segment);
+  }
+  return current;
+}
+
+/**
+ * Copy the parsed value at one path into the stored document, when the stored
+ * document lacks that key. Returns whether it wrote.
+ *
+ * The rules come from the decision recorded on #4. A key that is present keeps
+ * its value, whatever it is, `null` included. A parent that is absent or is not
+ * an object stops the write: a parent stored as `null` stays `null`, and nothing
+ * is written below it. The value written is what the schema's parse produced for
+ * this row, which is what `get()` returns for it — so a function default is
+ * called once, here, and its result is fixed in the row.
+ */
+function fillMissingKey(
+  stored: Record<string, unknown>,
+  parsed: Record<string, unknown>,
+  segments: readonly string[],
+): boolean {
+  let storedParent = stored;
+  let parsedParent = parsed;
+  for (const segment of segments.slice(0, -1)) {
+    const storedChild = readOwnProperty(storedParent, segment);
+    const parsedChild = readOwnProperty(parsedParent, segment);
+    if (!isRecord(storedChild) || !isRecord(parsedChild)) return false;
+    storedParent = storedChild;
+    parsedParent = parsedChild;
+  }
+  const lastSegment = segments[segments.length - 1] as string;
+  if (Object.hasOwn(storedParent, lastSegment)) return false;
+  const value = readOwnProperty(parsedParent, lastSegment);
+  if (value === undefined) return false;
+  writeOwnProperty(storedParent, lastSegment, value);
+  return true;
+}
+
+/**
+ * The stored text of one row with its missing defaults written in, or `null`
+ * when the row is left as it is.
+ *
+ * A row is left as it is when its JSON is malformed, when it does not parse
+ * under the current schema, when no listed key is missing, or when the filled
+ * document would not read back to the same values. The last check is the write
+ * gate's round-trip rule applied to the written keys: a `z.date()` default
+ * serialises to a string that `z.date()` rejects, and writing it would turn a
+ * readable row into an unreadable one.
+ */
+function backfillDocument(
+  text: string,
+  schema: z.ZodType,
+  paths: readonly BackfillPath[],
+): string | null {
+  let stored: unknown;
+  try {
+    stored = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!isRecord(stored)) return null;
+  const parsed = schema.safeParse(stored);
+  if (!parsed.success || !isRecord(parsed.data)) return null;
+
+  const filled: BackfillPath[] = [];
+  for (const path of paths) {
+    if (fillMissingKey(stored, parsed.data, path.segments)) filled.push(path);
+  }
+  if (filled.length === 0) return null;
+
+  const backfilledText = JSON.stringify(stored);
+  const reread = schema.safeParse(JSON.parse(backfilledText));
+  if (!reread.success) return null;
+  for (const path of filled) {
+    const written = readPathValue(parsed.data, path.segments);
+    const readBack = readPathValue(reread.data, path.segments);
+    if (differingPaths(written, readBack, undefined).length > 0) return null;
+  }
+  return backfilledText;
+}
+
+/**
+ * Write each declared default into the stored rows that lack its key, so that
+ * `json_extract(doc, '$.field')` reads what `get()` returns and `find`,
+ * `findOne`, `count`, `deleteMany` and `orderBy` agree with reads (#4).
+ *
+ * The SQL finds candidate rows with `json_type(doc, ?) IS NULL`, which is true
+ * for a missing key and false for a stored JSON `null`. Every path binds as a
+ * parameter; the statement text varies only with how many paths there are. The
+ * `CASE` keeps `json_type` away from a row whose JSON is malformed, where it
+ * would raise an error instead of answering.
+ *
+ * A probe outside any transaction runs first, so an open that finds nothing to
+ * fill takes no write lock. Otherwise the rows are read by keyset on `id` in
+ * batches of `BACKFILL_BATCH_SIZE`, and each batch is read and rewritten inside
+ * its own `BEGIN IMMEDIATE` transaction: the read and the write see the same
+ * rows, and no single transaction holds the write lock for the whole table.
+ * Inside an outer transaction, bun:sqlite runs each batch as a savepoint.
+ */
+function backfillDeclaredDefaults(
+  database: Database,
+  quotedTable: string,
+  schema: z.ZodType,
+  paths: readonly BackfillPath[],
+): void {
+  if (paths.length === 0) return;
+  const jsonPaths = paths.map((path) => path.jsonPath);
+  const lacksAKey =
+    `CASE WHEN json_valid(doc) THEN ` +
+    `(${paths.map(() => "json_type(doc, ?) IS NULL").join(" OR ")}) ELSE 0 END`;
+
+  const probe = database
+    .query(`SELECT 1 AS found FROM ${quotedTable} WHERE ${lacksAKey} LIMIT 1`)
+    .get(...jsonPaths);
+  if (probe === null) return;
+
+  const firstBatchStatement = database.query(
+    `SELECT id, doc FROM ${quotedTable} WHERE ${lacksAKey} ORDER BY id LIMIT ?`,
+  );
+  const nextBatchStatement = database.query(
+    `SELECT id, doc FROM ${quotedTable} WHERE id > ? AND ${lacksAKey} ORDER BY id LIMIT ?`,
+  );
+  const updateStatement = database.query(`UPDATE ${quotedTable} SET doc = ? WHERE id = ?`);
+
+  const runBatch = database.transaction((afterId: string | null) => {
+    const rows = (
+      afterId === null
+        ? firstBatchStatement.all(...jsonPaths, BACKFILL_BATCH_SIZE)
+        : nextBatchStatement.all(afterId, ...jsonPaths, BACKFILL_BATCH_SIZE)
+    ) as Array<{ id: string; doc: string }>;
+    for (const row of rows) {
+      const backfilledText = backfillDocument(row.doc, schema, paths);
+      if (backfilledText !== null) updateStatement.run(backfilledText, row.id);
+    }
+    return { rowsRead: rows.length, lastId: rows[rows.length - 1]?.id ?? null };
+  }).immediate;
+
+  let afterId: string | null = null;
+  for (;;) {
+    const batch = runBatch(afterId);
+    if (batch.rowsRead < BACKFILL_BATCH_SIZE) return;
+    afterId = batch.lastId;
+  }
+}
+
+/**
+ * The error an open throws when the backfill failed. The batch that failed has
+ * rolled back, and the open has dropped the indexes it created, so the message
+ * can say what state the file is in. Batches before the failing one stay
+ * committed; each of them wrote only the values its rows already read as.
+ *
+ * A UNIQUE violation gets its own wording because it is the expected way to get
+ * here: a `unique` index over a field added with a fixed default accepts the old
+ * rows while they lack the key (SQLite treats each missing value as distinct),
+ * and refuses the second row the backfill gives that same default.
+ */
+function describeBackfillFailure(collectionName: string, error: unknown): Error {
+  const detail = error instanceof Error ? error.message : String(error);
+  const uniqueHint = detail.includes("UNIQUE constraint failed")
+    ? ` A unique index covers a field whose declared default the backfill would ` +
+      `write into two or more rows. Declare that index non-unique, give the field a ` +
+      `default that differs per row, or write distinct values into those rows first.`
+    : "";
+  return new Error(
+    `collection("${collectionName}"): writing declared defaults into stored rows that ` +
+      `lack their keys failed, so the open was rolled back: the failing batch wrote ` +
+      `nothing, and the indexes this open created were dropped. Earlier batches stay ` +
+      `written; each wrote only the values its rows already read as.${uniqueHint} ` +
+      `(SQLite: ${detail})`,
+    { cause: error },
+  );
+}
+
 /**
  * Create a collection bound to a `bun:sqlite` database. Creates the backing
  * table and any declared expression indexes if they do not already exist.
@@ -1355,10 +1676,34 @@ function openResolvedCollection<TSchema extends z.ZodType>(
         `CREATE ${uniqueKeyword}INDEX IF NOT EXISTS "${databaseName}"."${index.name}" ON "${name}" (${index.expressions})`,
       );
     }
-    // Dropped only after the replacement exists: a process that dies between the
-    // two leaves a duplicate index the next open clears, where the other order
-    // would leave the table with neither — and, for a UNIQUE one, with no
-    // constraint.
+  }
+
+  // The backfill (#4) runs once the indexes exist, so a `unique` index refuses a
+  // default the backfill would write into two rows instead of being created over
+  // rows that already break it. A path this connection has already backfilled
+  // for this table is skipped; when none is left, so is the scan.
+  const backfillPaths = readBackfillPaths(schema, idField);
+  const alreadyBackfilled = readTableBinding(database, databaseName, name)?.backfilledPaths;
+  const pendingPaths = backfillPaths.filter(
+    (path) => alreadyBackfilled?.has(path.jsonPath) !== true,
+  );
+  try {
+    backfillDeclaredDefaults(database, quotedTable, schema, pendingPaths);
+  } catch (error) {
+    // Roll the open back: an index this open created goes again, so a failed
+    // open leaves the indexes as it found them. The superseded indexes have not
+    // been dropped yet (below), so this never removes the only copy of one.
+    for (const index of resolvedOptions.indexes) {
+      if (index.create) database.run(`DROP INDEX IF EXISTS "${databaseName}"."${index.name}"`);
+    }
+    throw describeBackfillFailure(name, error);
+  }
+
+  // Dropped only after the replacement exists and the backfill has succeeded: a
+  // process that dies between the two leaves a duplicate index the next open
+  // clears, where the other order would leave the table with neither — and, for
+  // a UNIQUE one, with no constraint.
+  for (const index of resolvedOptions.indexes) {
     if (index.supersedes !== null) {
       database.run(`DROP INDEX IF EXISTS "${databaseName}"."${index.supersedes}"`);
     }
@@ -1369,7 +1714,18 @@ function openResolvedCollection<TSchema extends z.ZodType>(
   // does against stored duplicates — leaves no binding for the next call to
   // collide with, which is the whole of F045 (#8): the table is open under this
   // identity convention, or it was never opened at all.
-  recordTableBinding(database, databaseName, name, idField);
+  //
+  // The backfilled paths are cached only when the open ran outside a
+  // transaction. Inside one, the backfill commits or rolls back with the outer
+  // transaction, and a cache entry for writes that were rolled back would make
+  // every later open on this connection skip rows that still lack the key.
+  recordTableBinding(
+    database,
+    databaseName,
+    name,
+    idField,
+    database.inTransaction ? [] : backfillPaths.map((path) => path.jsonPath),
+  );
 
   // Cached statements — bun:sqlite reuses the underlying prepared statement.
   const insertStatement = database.query(
@@ -1724,21 +2080,11 @@ function openResolvedCollection<TSchema extends z.ZodType>(
     (id: string, patch: Partial<TInput>): TDocument | null => {
       const row = getStatement.get(id) as { doc: string } | null;
       if (row === null) return null;
-      // A patch key holding `undefined` is "not supplied", not "assign nothing".
-      // Spread it in and `JSON.stringify` drops the key, the field's `.default(...)`
-      // refills it on the next parse, and the stored value is gone — silently, and
-      // on the most ordinary call there is: `update(id, { title: form.title })`
-      // with an optional `form.title`. Dropped keys leave the stored value alone;
-      // clearing a field means naming the value you want it cleared to.
-      const supplied = Object.fromEntries(
-        Object.entries(patch as Record<string, unknown>).filter(
-          ([, value]) => value !== undefined,
-        ),
-      );
       // The patch merges into the *stored* document, not into the parsed output
       // of a read: parsed output is `z.output`, feeding it back as `z.input`
-      // re-applies every transform the schema carries.
-      const merged = { ...readStoredJson(id, row.doc), ...supplied };
+      // re-applies every transform the schema carries. The merge is deep and
+      // skips `undefined` at every depth; `mergePatch` states the rule.
+      const merged = mergePatch(readStoredJson(id, row.doc), patch as Record<string, unknown>);
       const parsed = schema.parse(merged) as Record<string, unknown>;
       if (readId(parsed) !== id) {
         throw new Error(`update("${id}"): a patch must not change the id field "${idField}"`);

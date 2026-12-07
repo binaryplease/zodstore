@@ -313,6 +313,58 @@ export function readDeclaredFieldNames(schema: unknown, depth = 0): string[] {
 }
 
 /**
+ * Every field path a schema declares a default at, as segment lists, for the
+ * backfill a collection runs when it is opened (#4).
+ *
+ * The walk reads declared object shapes only, through the same wrappers
+ * `readObjectShape` follows, and lists a field when `hasDeclaredDefault` says it
+ * supplies a value of its own. It then descends into that field's own declared
+ * shape, whether or not the field has a default: a parent without one is present
+ * on every row that parses, so its members can still be missing. A parent is
+ * listed before its members, so a caller filling paths in order writes a missing
+ * parent whole before it looks below it.
+ *
+ * It does not descend into containers (an array's elements, a record's values,
+ * a tuple, a `.catchall()`): a where-clause cannot address a member inside one,
+ * and agreement between SQL-side filters and reads is what the backfill is for.
+ * It does not follow a union or an intersection either, because `readObjectShape`
+ * answers `"opaque"` for those and there is no one shape to list.
+ *
+ * Segments are returned as written in the schema. Which of them can become a
+ * JSON path is the caller's decision, because the caller owns the path syntax.
+ */
+export function readDefaultedFieldPaths(schema: unknown): string[][] {
+  const paths: string[][] = [];
+  collectDefaultedFieldPaths(schema, [], new Set(), paths);
+  return paths;
+}
+
+/**
+ * One step of `readDefaultedFieldPaths`. `walkedShapes` ends a self-referential
+ * schema, and the prefix length bound ends a `z.lazy()` that builds a new shape
+ * on every call, which no identity check can catch.
+ */
+function collectDefaultedFieldPaths(
+  schema: unknown,
+  prefix: readonly string[],
+  walkedShapes: Set<object>,
+  paths: string[][],
+): void {
+  if (prefix.length >= MAX_WRAPPER_DEPTH) return;
+  const reading = readObjectShape(schema);
+  if (reading.kind !== "declared" || walkedShapes.has(reading.shape)) return;
+  walkedShapes.add(reading.shape);
+  for (const [fieldName, fieldSchema] of Object.entries(reading.shape)) {
+    const fieldPath = [...prefix, fieldName];
+    if (hasDeclaredDefault(fieldSchema)) paths.push(fieldPath);
+    collectDefaultedFieldPaths(fieldSchema, fieldPath, walkedShapes, paths);
+  }
+  // A shape reached again on a sibling path is listed again there: the memo only
+  // stops a shape from being re-entered below itself.
+  walkedShapes.delete(reading.shape);
+}
+
+/**
  * Whether a field supplies a value of its own when the key is absent. Asked of
  * the schema by parsing `undefined` rather than by reading Zod internals, so it
  * holds across Zod 3 and Zod 4 and across `.default()`, `.catch()`, and a

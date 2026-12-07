@@ -95,7 +95,7 @@ users.findOne({ where: { name: "Alice" } });
 users.count({ active: true });
 users.validate();                        // → [{ id, error }] for rows the schema now rejects
 
-users.update("user_alice", { age: 31 }); // shallow-merge + re-validate; null if absent
+users.update("user_alice", { age: 31 }); // deep-merge + re-validate; null if absent
 users.replace("user_alice", { id: "user_alice", name: "Alice II" });
 users.upsert({ id: "user_bob", name: "Bob" });
 users.delete("user_alice");              // → boolean
@@ -147,9 +147,10 @@ consequences of that, both deliberate:
 
 - **A stored `null` and an absent key are the same thing here.** `json_extract` returns SQL
   `NULL` for a JSON `null` and for a key that is not in the document, so `eq: null`,
-  `isNull: true`, `ne` and `notIn` cannot tell them apart and do not try. A field added by
-  an extended schema reads as absent on every row written before it existed, and reads as
-  `null` under these operators — see
+  `isNull: true`, `ne` and `notIn` cannot tell them apart and do not try. Opening a
+  collection writes each declared default into the rows that lack its key, so a field added
+  by an extended schema is absent only from the rows that backfill leaves alone, and reads
+  as `null` under these operators there — see
   [Forward compatibility](#forward-compatibility-no-migrations).
 - **A `null` inside an `in`/`notIn` list names that same "no value".** It is a member of
   the set rather than a bound parameter nothing can equal, so `in: [null]` means
@@ -524,8 +525,8 @@ somewhere, for instance.
 ## Forward compatibility (no migrations)
 
 Because every non-identity field declares a `.default(...)`, you extend a schema by
-appending a defaulted field — no migration, no backfill. Rows written under the old
-schema parse cleanly under the new one, with the default filling the gap at read time:
+appending a defaulted field, and you write no migration. Rows written under the old
+schema parse cleanly under the new one, with the default filling the gap:
 
 ```ts
 // v1 wrote: { id: "user_legacy", name: "Legacy" }
@@ -534,9 +535,52 @@ const UsersV2 = z.object({
   name: z.string().default(""),
   role: z.enum(["admin", "member"]).default("member"), // new field
 });
-store.collection("users", UsersV2).get("user_legacy");
+const users = store.collection("users", UsersV2);
+users.get("user_legacy");
 // → { id: "user_legacy", name: "Legacy", role: "member" }
+users.count({ role: "member" });   // counts user_legacy too
 ```
+
+**Opening a collection backfills declared defaults.** A where-clause, a count, a
+`deleteMany` and an `orderBy` run in SQL over the stored JSON, where a key the row does not
+hold reads as `NULL`, not as its default. So the open writes each declared default into
+every stored row that lacks the key, and from then on SQL reads the value `get()` returns.
+The library derives the backfill from the declared defaults alone; there is still nothing
+for you to write. The backfill only adds missing keys:
+
+- An existing value is never overwritten, a stored `null` included.
+- A key the new schema no longer declares is never removed.
+- A parent stored as `null` stays `null`; no default is written into or below it.
+- A row that does not parse under the current schema, or whose JSON is malformed, is left
+  unchanged. `validate()` lists those rows.
+- A default is written only where the filled row reads back to the same value, so a
+  `z.date()` default (whose stored string `z.date()` rejects) is not written. Use
+  `dateParser`.
+- Only paths a where-clause can name are backfilled: dotted identifier paths through
+  declared objects. Members inside arrays and records are not.
+
+What that costs and changes:
+
+- **The write lock.** An open probes for rows that lack a declared key without taking a
+  lock. When it finds some, it reads and rewrites them by `id` in batches of 1,000, each in
+  its own `BEGIN IMMEDIATE` transaction, so the open waits for the write lock once per
+  batch and fails after `busyTimeoutMs` like any other write.
+- **A function default is fixed once per row.** `.default(() => crypto.randomUUID())` or
+  `.default(() => new Date())` is called once for each row the backfill fills, and every
+  later read returns that stored value. Before the backfill, every read of such a row
+  produced a new value.
+- **A `unique` index on a new field with a fixed default makes the open throw.** The index
+  accepts the old rows while they lack the key, and refuses the second row the backfill
+  gives the same default. The failing batch rolls back, the indexes that open created are
+  dropped, and no binding is recorded. Declare the index non-unique, give the field a
+  default that differs per row, or write distinct values first.
+- **A rolling deploy leaves a gap.** A process still on the old schema can write rows
+  without the new key after a new-schema process has run the scan. Those rows read as
+  `NULL` in SQL until the next open by a new-schema process fills them. A reopen of the same
+  collection on the same connection does not rescan: the connection remembers which paths
+  it has backfilled for that table, in memory only, so the next process or connection that
+  opens the file is the one that fills them. An open inside a transaction remembers
+  nothing, because a rollback would undo its writes.
 
 Identity fields (`id`, foreign keys) carry no default and fail loudly when absent —
 a fabricated id is worse than a missing one. They are the honest exception to the
@@ -710,14 +754,31 @@ transaction, so it holds the write lock across both statements. A second connect
 racing the same row waits out its `busyTimeoutMs` and then fails loudly — it never has
 its committed change silently overwritten. `replace` takes the write lock the same way.
 
-**A patch key holding `undefined` is not supplied**, and leaves the stored value alone —
-the same reading a `where` gives an absent value, so a patch built from optional inputs
-cannot erase a field it never mentioned:
+**A patch merges deeply.** A plain object in the patch merges into the stored object at
+the same key, at every depth, so a nested member the patch does not name keeps its stored
+value. An array is replaced wholesale, never merged element by element, and any other
+value replaces the stored one:
+
+```ts
+// stored: { id: "u1", profile: { name: "Ada", bio: "mathematician", tags: ["a", "b"] } }
+profiles.update("u1", { profile: { name: "Ada Lovelace", tags: ["c"] } });
+// → { id: "u1", profile: { name: "Ada Lovelace", bio: "mathematician", tags: ["c"] } }
+```
+
+**A patch key holding `undefined` is not supplied**, at every depth, and leaves the stored
+value alone — the same reading a `where` gives an absent value, so a patch built from
+optional inputs cannot erase a field it never mentioned:
 
 ```ts
 users.update("user_alice", { name: form.name, age: 31 });  // form.name?: string
 // → age is 31; name keeps whatever was stored, even when form.name is undefined
+profiles.update("u1", { profile: { name: form.name, bio: form.bio } });  // form.bio?: string
+// → profile.bio keeps whatever was stored, even when form.bio is undefined
 ```
+
+The merged document still goes through `schema.parse`. The patch's type is
+`Partial<TInput>`, which is partial at the top level only, so a nested object in a patch
+still has to carry any defaultless `ref()` member its schema declares.
 
 To *clear* a field, name the value you want it cleared to — `{ nickname: null }` on a
 nullable field, or the empty value the schema takes. This matters because every
