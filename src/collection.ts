@@ -1444,11 +1444,17 @@ interface InsertedKey {
 }
 
 /**
- * Add keys to a stored JSON text and return the new text. The backfill gets
- * this from SQLite's `json_insert` (`backfillDeclaredDefaults`), so every key
- * and value the text already holds stays as stored.
+ * Add keys to a stored JSON text and return the new text, or `null` when SQLite
+ * does not accept the text as JSON. The backfill gets this from SQLite's
+ * `json_insert` (`backfillDeclaredDefaults`), so every key and value the text
+ * already holds stays as stored.
+ *
+ * `null` covers a text `JSON.parse` reads and SQLite refuses, such as one nested
+ * deeper than SQLite's limit of 1,000 levels. The batch read filters those out
+ * with `json_valid`, but a row changed before the write lock is re-read without
+ * that filter, and `json_insert` throws on such a text.
  */
-type InsertKeys = (text: string, keys: readonly InsertedKey[]) => string;
+type InsertKeys = (text: string, keys: readonly InsertedKey[]) => string | null;
 
 /**
  * The stored text of one row with its missing defaults written in, or `null`
@@ -1496,6 +1502,11 @@ function backfillDocument(
       valueText: JSON.stringify(readPathValue(stored, path.segments)),
     })),
   );
+  // `json_insert` follows the first of two duplicate keys and `JSON.parse` the
+  // last, so a key missing under the last one can be present to SQLite, which
+  // then adds nothing. Writing that unchanged text would take the write lock
+  // for no change, and the row would match the candidate query on every open.
+  if (backfilledText === null || backfilledText === text) return null;
   const reread = schema.safeParse(JSON.parse(backfilledText));
   if (!reread.success) return null;
   for (const path of filled) {
@@ -1558,8 +1569,10 @@ function backfillDeclaredDefaults(
   const insertKeys: InsertKeys = (text, keys) => {
     const pairs = keys.map(() => "?, json(?)").join(", ");
     const row = database
-      .query(`SELECT json_insert(?, ${pairs}) AS doc`)
-      .get(text, ...keys.flatMap((key) => [key.jsonPath, key.valueText])) as { doc: string };
+      .query(`SELECT CASE WHEN json_valid(?) THEN json_insert(?, ${pairs}) END AS doc`)
+      .get(text, text, ...keys.flatMap((key) => [key.jsonPath, key.valueText])) as {
+      doc: string | null;
+    };
     return row.doc;
   };
 

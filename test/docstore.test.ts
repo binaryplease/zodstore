@@ -1849,9 +1849,10 @@ describe("an open backfills declared defaults (F041, #4)", () => {
 
   // #24 (audit NST20656, finding 4): the open drops the indexes it created when
   // the backfill fails, and a drop that fails too must not replace the backfill's
-  // error. Both fail here on `SQLITE_BUSY`: the function default runs while the
-  // backfill works out a row's new text, before it takes the write lock, and
-  // once the open's index exists it has a second connection take that lock.
+  // error. Both fail here on `SQLITE_BUSY`. The open calls the function default
+  // when it reads which fields declare defaults (`readBackfillPaths`), after it
+  // has created the index and before the backfill takes the write lock; once the
+  // index exists, the default has a second connection take that lock.
   test("a failing cleanup DROP INDEX after a failed backfill keeps the backfill error and names the drop (#24)", () => {
     withTemporaryDirectory((path) => {
       const writer = createStore({ path });
@@ -2000,6 +2001,97 @@ describe("an open backfills declared defaults (F041, #4)", () => {
     expect(storedText("a")).toBe('{"id":"a","n":1,"extra":12345678901234567890,"role":"member"}');
     expect(storedText("b")).toBe('{"id":"b","n":1,"dup":1,"dup":2,"role":"member"}');
     expect(people.count({ role: "member" })).toBe(2);
+  });
+
+  // Review NST20692, finding 1: `JSON.parse` keeps the last of two duplicate
+  // keys and `json_insert` follows the first. With the first `profile` stored as
+  // null, `json_insert` added nothing, the unchanged text was still written
+  // under the write lock, and the row matched again on every open — #21's
+  // failure, reached through a #22 row.
+  test("a row whose duplicate key hides the missing one from SQLite takes no write lock (#21, #22)", () => {
+    withTemporaryDirectory((path) => {
+      const ProfilesVersion2 = z.object({
+        id: z.string(),
+        profile: z
+          .object({ name: z.string().default(""), bio: z.string().default("(none)") })
+          .nullable()
+          .default(null),
+      });
+      const duplicateText = '{"id":"u1","profile":null,"profile":{"name":"x"}}';
+      const writer = createStore({ path });
+      writer.database.run(`CREATE TABLE "profiles" (id TEXT PRIMARY KEY, doc TEXT NOT NULL)`);
+      writer.database.query(`INSERT INTO "profiles" (id, doc) VALUES (?, ?)`).run("u1", duplicateText);
+      writer.close();
+
+      // Two opens, each on a fresh connection: the row still matches the
+      // candidate query on the second, and it still takes no lock there.
+      for (const freshConnection of ["first", "second"]) {
+        const lockHolder = new Database(path);
+        lockHolder.run("BEGIN IMMEDIATE");
+        const store = createStore({ path, busyTimeoutMs: 2_000 });
+        try {
+          expect(() => store.collection("profiles", ProfilesVersion2), freshConnection).not.toThrow();
+          expect(readTotalChanges(store)).toBe(0);
+          expect(
+            (store.database.query(`SELECT doc FROM "profiles"`).get() as { doc: string }).doc,
+          ).toBe(duplicateText);
+        } finally {
+          lockHolder.run("ROLLBACK");
+          lockHolder.close();
+          store.close();
+        }
+      }
+    });
+  });
+
+  // Review NST20692, finding 2: a row is read without a lock and read again
+  // under it. A row changed in between is filled from its new text, a row
+  // deleted in between is skipped, and a new text SQLite refuses as JSON (here
+  // nested past SQLite's 1,000-level limit, which `JSON.parse` reads) is left as
+  // it is instead of making `json_insert` throw and fail the open.
+  test("a row changed or deleted between the unlocked read and the write lock is re-read under the lock", () => {
+    withTemporaryDirectory((path) => {
+      const writer = createStore({ path });
+      writer.collection("people", PeopleVersion1).insertMany([
+        { id: "p_changed", name: "one" },
+        { id: "p_deep", name: "two" },
+        { id: "p_deleted", name: "three" },
+      ]);
+      writer.close();
+
+      const deepText = `{"id":"p_deep","name":"two","nested":${"[".repeat(1_100)}${"]".repeat(1_100)}}`;
+      const otherConnection = new Database(path);
+      let changed = false;
+      // A top-level refinement runs when a whole stored row is parsed, which
+      // the open first does in the unlocked batch read.
+      const schema = PeopleVersion2.superRefine(() => {
+        if (changed) return;
+        changed = true;
+        otherConnection.run(
+          `UPDATE "people" SET doc = '{"id":"p_changed","name":"changed"}' WHERE id = 'p_changed'`,
+        );
+        otherConnection.query(`UPDATE "people" SET doc = ? WHERE id = 'p_deep'`).run(deepText);
+        otherConnection.run(`DELETE FROM "people" WHERE id = 'p_deleted'`);
+      });
+
+      const store = createStore({ path });
+      try {
+        expect(() => store.collection("people", schema)).not.toThrow();
+        expect(changed).toBe(true);
+        const storedText = (id: string): string | null =>
+          (
+            store.database.query(`SELECT doc FROM "people" WHERE id = ?`).get(id) as {
+              doc: string;
+            } | null
+          )?.doc ?? null;
+        expect(storedText("p_changed")).toBe('{"id":"p_changed","name":"changed","role":"member"}');
+        expect(storedText("p_deep")).toBe(deepText);
+        expect(storedText("p_deleted")).toBeNull();
+      } finally {
+        otherConnection.close();
+        store.close();
+      }
+    });
   });
 
   test("a second open by a fresh connection writes 0 rows", () => {
