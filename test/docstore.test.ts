@@ -407,14 +407,13 @@ describe("ne and notIn keep the null-valued rows (F042)", () => {
   });
 
   test("an absent key answers as a stored null does, because json_extract cannot tell them apart", () => {
-    // A field added by an extended schema is absent from every row written
-    // before it existed, and `json_extract` returns SQL NULL for an absent key
-    // exactly as it does for a stored JSON null — so the documented semantic is
-    // that the two are one and the same to a where-clause.
+    // `json_extract` returns SQL NULL for an absent key exactly as it does for a
+    // stored JSON null — so the documented semantic is that the two are one and
+    // the same to a where-clause.
     //
-    // Whether the *default* the extended schema declares should show through to
-    // a SQL-side filter instead is the open question of #4 (F041), which is
-    // independent of this one and deliberately not decided here.
+    // Since #4 (F041) the extended schema's open writes its declared default into
+    // the legacy row. This default is `null`, so the stored key holds JSON null
+    // and the answers below are the same ones an absent key gave.
     const store = createStore();
     const oldPeople = store.collection(
       "people",
@@ -1167,6 +1166,266 @@ describe("an undefined patch key is not supplied (F023)", () => {
   });
 });
 
+// F049 (#12) — F023's strip was one level deep and the merge was a shallow
+// spread, so a nested patch object replaced the stored one, `undefined`s and all,
+// and every member it did not carry fell back to its default. `update` now
+// merges plain objects deeply and skips `undefined` at every depth.
+describe("a nested patch merges, and a nested undefined is not supplied (F049, #12)", () => {
+  const ProfileSchema = z.object({
+    id: z.string(),
+    profile: z
+      .object({
+        name: z.string().default(""),
+        bio: z.string().default("(none)"),
+        nickname: z.string().nullable().default(null),
+        tags: z.array(z.string()).default([]),
+        settings: z
+          .object({
+            theme: z.string().default("light"),
+            density: z.string().default("normal"),
+            accent: z.string().nullable().default(null),
+            shortcuts: z.array(z.string()).default([]),
+          })
+          .default({ theme: "light", density: "normal", accent: null, shortcuts: [] }),
+      })
+      .default({
+        name: "",
+        bio: "(none)",
+        nickname: null,
+        tags: [],
+        settings: { theme: "light", density: "normal", accent: null, shortcuts: [] },
+      }),
+  });
+
+  function seeded() {
+    const store = createStore();
+    const profiles = store.collection("profiles", ProfileSchema);
+    profiles.insert({
+      id: "u1",
+      profile: {
+        name: "Ada",
+        bio: "mathematician",
+        nickname: "countess",
+        tags: ["analytical", "engine"],
+        settings: { theme: "dark", density: "compact", accent: "teal", shortcuts: ["g", "h"] },
+      },
+    });
+    return profiles;
+  }
+
+  test("an undefined nested key leaves the stored value as it is (the reproduction)", () => {
+    const profiles = seeded();
+    const form: { name: string; bio?: string } = { name: "Ada Lovelace" };
+    profiles.update("u1", { profile: { name: form.name, bio: form.bio } });
+    const stored = profiles.get("u1")?.profile;
+    expect(stored?.name).toBe("Ada Lovelace");
+    expect(stored?.bio).toBe("mathematician");
+  });
+
+  test("a nested key omitted entirely keeps its stored value too", () => {
+    const profiles = seeded();
+    profiles.update("u1", { profile: { name: "Ada Lovelace" } });
+    expect(profiles.get("u1")?.profile).toEqual({
+      name: "Ada Lovelace",
+      bio: "mathematician",
+      nickname: "countess",
+      tags: ["analytical", "engine"],
+      settings: { theme: "dark", density: "compact", accent: "teal", shortcuts: ["g", "h"] },
+    });
+  });
+
+  test("at depth three, an undefined key and an omitted key both keep their stored values", () => {
+    const profiles = seeded();
+    const density: string | undefined = undefined;
+    profiles.update("u1", { profile: { settings: { theme: "solarized", density } } });
+    expect(profiles.get("u1")?.profile.settings).toEqual({
+      theme: "solarized",
+      density: "compact",
+      accent: "teal",
+      shortcuts: ["g", "h"],
+    });
+  });
+
+  test("an explicit null still sets null, at depth two and three", () => {
+    const profiles = seeded();
+    profiles.update("u1", { profile: { nickname: null, settings: { accent: null } } });
+    const stored = profiles.get("u1")?.profile;
+    expect(stored?.nickname).toBeNull();
+    expect(stored?.settings.accent).toBeNull();
+    expect(stored?.bio).toBe("mathematician");
+    expect(stored?.settings.theme).toBe("dark");
+  });
+
+  test("an array is replaced wholesale, at depth two and three", () => {
+    const profiles = seeded();
+    profiles.update("u1", { profile: { tags: ["poet"], settings: { shortcuts: [] } } });
+    const stored = profiles.get("u1")?.profile;
+    expect(stored?.tags).toEqual(["poet"]);
+    expect(stored?.settings.shortcuts).toEqual([]);
+  });
+
+  test("a nested ref() field is unaffected by a patch that omits it or holds undefined", () => {
+    const store = createStore();
+    const teams = store.collection(
+      "teams",
+      z.object({
+        id: z.string(),
+        lead: z
+          .object({ name: z.string().default(""), managerId: ref("user").nullable() })
+          .default({ name: "", managerId: null }),
+      }),
+    );
+    teams.insert({ id: "t_1", lead: { name: "Ada", managerId: "user_babbage" } });
+    // `Partial<TInput>` is shallow, so its type still asks for the defaultless
+    // nested reference; the cast states a patch the runtime merge accepts.
+    type TeamPatch = Parameters<typeof teams.update>[1];
+    teams.update("t_1", { lead: { name: "Ada Lovelace" } } as TeamPatch);
+    expect(teams.get("t_1")?.lead).toEqual({ name: "Ada Lovelace", managerId: "user_babbage" });
+    teams.update("t_1", { lead: { managerId: undefined } } as unknown as TeamPatch);
+    expect(teams.get("t_1")?.lead.managerId).toBe("user_babbage");
+    // Naming a value still sets it, `null` included.
+    teams.update("t_1", { lead: { managerId: null } } as TeamPatch);
+    expect(teams.get("t_1")?.lead.managerId).toBeNull();
+  });
+
+  test("a patch object over a stored null is written with its undefined keys dropped", () => {
+    const store = createStore();
+    const notes = store.collection(
+      "notes",
+      z.object({
+        id: z.string(),
+        meta: z
+          .object({ title: z.string().default(""), color: z.string().default("grey") })
+          .nullable()
+          .default(null),
+      }),
+    );
+    notes.insert({ id: "n_1", meta: null });
+    notes.update("n_1", { meta: { title: "first", color: undefined } });
+    expect(notes.get("n_1")?.meta).toEqual({ title: "first", color: "grey" });
+  });
+
+  test("a __proto__ key in a parsed patch neither throws nor reaches Object.prototype", () => {
+    const profiles = seeded();
+    const patch = JSON.parse('{"profile":{"__proto__":{"polluted":true},"name":"x"}}') as {
+      profile: { name: string };
+    };
+    profiles.update("u1", patch);
+    expect(profiles.get("u1")?.profile.name).toBe("x");
+    expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+  });
+
+  // The audit of this change (NST20656, finding 1): a merge into an object whose
+  // keys are caller data could only add keys, so a revocation was ignored. Those
+  // objects are replaced wholesale, as they were before the deep merge.
+  test("a record is replaced wholesale, so a patch revokes a key", () => {
+    const store = createStore();
+    const accounts = store.collection(
+      "accounts",
+      z.object({ id: z.string(), permissions: z.record(z.string(), z.boolean()).default({}) }),
+    );
+    accounts.insert({ id: "u1", permissions: { admin: true, read: true } });
+    accounts.update("u1", { permissions: { read: true } });
+    expect(accounts.get("u1")?.permissions).toEqual({ read: true });
+  });
+
+  test("a passthrough or catchall object is replaced wholesale, on both peer majors", () => {
+    const store = createStore();
+    const articles = store.collection(
+      "articles",
+      z.object({
+        id: z.string(),
+        meta: z.object({ tag: z.string().default("") }).passthrough().default({ tag: "" }),
+        extra: z.object({ tag: z.string().default("") }).catchall(z.string()).default({ tag: "" }),
+      }),
+    );
+    articles.insert({
+      id: "a",
+      meta: { tag: "t", secretToken: "s1" },
+      extra: { tag: "t", secretToken: "s1" },
+    });
+    articles.update("a", { meta: { tag: "t2" }, extra: { tag: "t2" } });
+    expect(articles.get("a")?.meta).toEqual({ tag: "t2" });
+    expect(articles.get("a")?.extra).toEqual({ tag: "t2" });
+
+    // The library's types come from the Zod 4 copy, so a Zod 3 schema is passed
+    // through a cast, as the other older-major tests in this file do.
+    const legacySchema = zodThree.object({
+      id: zodThree.string(),
+      meta: zodThree
+        .object({ tag: zodThree.string().default("") })
+        .passthrough()
+        .default({ tag: "" }),
+    });
+    const legacy = store.collection(
+      "legacy_articles",
+      legacySchema as unknown as z.ZodType,
+    ) as unknown as {
+      insert(input: zodThree.input<typeof legacySchema>): unknown;
+      update(id: string, patch: { meta: { tag: string } }): unknown;
+      get(id: string): zodThree.output<typeof legacySchema> | null;
+    };
+    legacy.insert({ id: "a", meta: { tag: "t", secretToken: "s1" } });
+    legacy.update("a", { meta: { tag: "t2" } });
+    expect(legacy.get("a")?.meta).toEqual({ tag: "t2" });
+  });
+
+  test("a union is replaced wholesale, so a variant change leaves nothing of the old one", () => {
+    const store = createStore();
+    const looseRoles = store.collection(
+      "loose_roles",
+      z.object({
+        id: z.string(),
+        role: z
+          .union([
+            z.object({ kind: z.literal("admin"), scopes: z.array(z.string()) }).passthrough(),
+            z.object({ kind: z.literal("user") }).passthrough(),
+          ])
+          .default({ kind: "user" }),
+      }),
+      { enforceDefaults: false },
+    );
+    looseRoles.insert({ id: "u1", role: { kind: "admin", scopes: ["all"] } });
+    looseRoles.update("u1", { role: { kind: "user" } });
+    expect(looseRoles.get("u1")?.role).toEqual({ kind: "user" });
+
+    const strictRoles = store.collection(
+      "strict_roles",
+      z.object({
+        id: z.string(),
+        role: z
+          .discriminatedUnion("kind", [
+            z.object({ kind: z.literal("admin"), scopes: z.array(z.string()) }).strict(),
+            z.object({ kind: z.literal("user") }).strict(),
+          ])
+          .default({ kind: "user" }),
+      }),
+      { enforceDefaults: false },
+    );
+    strictRoles.insert({ id: "u1", role: { kind: "admin", scopes: ["all"] } });
+    // A merge kept `scopes` and the strict variant refused it; a replacement fits.
+    strictRoles.update("u1", { role: { kind: "user" } });
+    expect(strictRoles.get("u1")?.role).toEqual({ kind: "user" });
+  });
+
+  test("a .strict() object is closed and still merges key by key", () => {
+    const store = createStore();
+    const settings = store.collection(
+      "settings",
+      z.object({
+        id: z.string(),
+        display: z
+          .object({ theme: z.string().default("light"), density: z.string().default("normal") })
+          .strict()
+          .default({ theme: "light", density: "normal" }),
+      }),
+    );
+    settings.insert({ id: "s1", display: { theme: "dark", density: "compact" } });
+    settings.update("s1", { display: { theme: "solarized" } });
+    expect(settings.get("s1")?.display).toEqual({ theme: "solarized", density: "compact" });
+  });
+});
+
 describe("populate — batched join", () => {
   function seeded() {
     const store = createStore();
@@ -1221,6 +1480,336 @@ describe("forward-compatible defaults", () => {
       id: "user_legacy",
       name: "Legacy",
       role: "member",
+    });
+  });
+});
+
+// F041 (#4) — a field added by an extended schema was missing from every row
+// written before it, so `json_extract` read SQL NULL where `get()` read the
+// default, and filters, counts, deletes and sorts acted on a different set than
+// reads showed. Opening a collection now writes each declared default into the
+// stored rows that lack its key.
+describe("an open backfills declared defaults (F041, #4)", () => {
+  const PeopleVersion1 = z.object({ id: z.string(), name: z.string().default("") });
+  const PeopleVersion2 = PeopleVersion1.extend({
+    role: z.enum(["member", "admin"]).default("member"),
+  });
+
+  /** The stored JSON of one row, read past the schema. */
+  function readStoredDocument(store: DocStore, table: string, id: string): unknown {
+    const row = store.database
+      .query(`SELECT doc FROM "${table}" WHERE id = ?`)
+      .get(id) as { doc: string } | null;
+    return row === null ? null : (JSON.parse(row.doc) as unknown);
+  }
+
+  /** Rows the connection has inserted, updated or deleted since it opened. */
+  function readTotalChanges(store: DocStore): number {
+    return (store.database.query("SELECT total_changes() AS changes").get() as { changes: number })
+      .changes;
+  }
+
+  const ids = (documents: Array<{ id: string }>): string[] =>
+    documents.map((document) => document.id);
+
+  test("count, find, findOne, orderBy and deleteMany agree with get() across an extension", () => {
+    const store = createStore();
+    store.collection("people", PeopleVersion1).insert({ id: "p_old", name: "old" });
+
+    const people = store.collection("people", PeopleVersion2);
+    people.insert({ id: "p_new", name: "new", role: "member" });
+    people.insert({ id: "p_admin", name: "admin", role: "admin" });
+
+    expect(people.get("p_old")?.role).toBe("member");
+    // Two rows read as "member", and every SQL-side read now counts both.
+    expect(people.count({ role: "member" })).toBe(2);
+    expect(ids(people.find({ where: { role: "member" }, orderBy: { field: "id" } }))).toEqual([
+      "p_new",
+      "p_old",
+    ]);
+    expect(
+      ids(people.find({ where: { role: { in: ["member"] } }, orderBy: { field: "id" } })),
+    ).toEqual(["p_new", "p_old"]);
+    expect(ids(people.find({ where: { role: { ne: "member" } } }))).toEqual(["p_admin"]);
+    expect(people.findOne({ where: { id: "p_old", role: "member" } })?.id).toBe("p_old");
+    // An absent key sorted as NULL, first; the backfilled one sorts as its value.
+    expect(
+      ids(people.find({ orderBy: [{ field: "role" }, { field: "id" }] })),
+    ).toEqual(["p_admin", "p_new", "p_old"]);
+
+    // The shape that lost data: "everyone who is not a member" must not take a
+    // row that reads as "member". Asserted by the ids that survive.
+    people.deleteMany({ role: { ne: "member" } });
+    expect(ids(people.find({ orderBy: { field: "id" } }))).toEqual(["p_new", "p_old"]);
+  });
+
+  test("a file written under the old schema answers the same after a fresh process opens it", () => {
+    withTemporaryDirectory((path) => {
+      const first = createStore({ path });
+      first.collection("people", PeopleVersion1).insertMany([
+        { id: "p_1", name: "one" },
+        { id: "p_2", name: "two" },
+      ]);
+      first.close();
+
+      const second = createStore({ path });
+      const people = second.collection("people", PeopleVersion2);
+      expect(people.count({ role: "member" })).toBe(2);
+      expect(readStoredDocument(second, "people", "p_1")).toEqual({
+        id: "p_1",
+        name: "one",
+        role: "member",
+      });
+      second.close();
+    });
+  });
+
+  test("rows past one batch are all backfilled", () => {
+    const store = createStore();
+    const rowCount = 2_500;
+    store
+      .collection("people", PeopleVersion1)
+      .insertMany(
+        [...Array(rowCount).keys()].map((position) => ({
+          id: `p_${String(position).padStart(5, "0")}`,
+        })),
+      );
+    const people = store.collection("people", PeopleVersion2, { maxRows: null });
+    expect(people.count({ role: "member" })).toBe(rowCount);
+  });
+
+  test("a nested default is written into a stored parent, and agrees with a dotted filter", () => {
+    const store = createStore();
+    store
+      .collection(
+        "profiles",
+        z.object({
+          id: z.string(),
+          profile: z.object({ name: z.string().default("") }).default({ name: "" }),
+        }),
+      )
+      .insert({ id: "u_1", profile: { name: "Ada" } });
+
+    const profiles = store.collection(
+      "profiles",
+      z.object({
+        id: z.string(),
+        profile: z
+          .object({ name: z.string().default(""), bio: z.string().default("(none)") })
+          .default({ name: "", bio: "(none)" }),
+      }),
+    );
+    expect(readStoredDocument(store, "profiles", "u_1")).toEqual({
+      id: "u_1",
+      profile: { name: "Ada", bio: "(none)" },
+    });
+    expect(ids(profiles.find({ where: { "profile.bio": "(none)" } }))).toEqual(["u_1"]);
+  });
+
+  test("a key the new schema no longer declares stays stored", () => {
+    const store = createStore();
+    store
+      .collection("people", PeopleVersion1.extend({ legacy: z.string().default("") }))
+      .insert({ id: "p_1", name: "one", legacy: "keep" });
+
+    store.collection("people", PeopleVersion2);
+    expect(readStoredDocument(store, "people", "p_1")).toEqual({
+      id: "p_1",
+      name: "one",
+      legacy: "keep",
+      role: "member",
+    });
+  });
+
+  test("an existing value is never overwritten, a stored null included", () => {
+    const store = createStore();
+    const nullableVersion1 = z.object({
+      id: z.string(),
+      nickname: z.string().nullable().default(null),
+    });
+    store.collection("people", nullableVersion1).insert({ id: "p_1", nickname: null });
+
+    store.collection(
+      "people",
+      z.object({ id: z.string(), nickname: z.string().nullable().default("anonymous") }),
+    );
+    expect(readStoredDocument(store, "people", "p_1")).toEqual({ id: "p_1", nickname: null });
+  });
+
+  test("a parent stored as null stays null, and nothing is written below it", () => {
+    const store = createStore();
+    store
+      .collection(
+        "profiles",
+        z.object({
+          id: z.string(),
+          profile: z.object({ name: z.string().default("") }).nullable().default(null),
+        }),
+      )
+      .insertMany([
+        { id: "u_null", profile: null },
+        { id: "u_set", profile: { name: "Ada" } },
+      ]);
+
+    store.collection(
+      "profiles",
+      z.object({
+        id: z.string(),
+        profile: z
+          .object({ name: z.string().default(""), bio: z.string().default("(none)") })
+          .nullable()
+          .default(null),
+      }),
+    );
+    expect(readStoredDocument(store, "profiles", "u_null")).toEqual({
+      id: "u_null",
+      profile: null,
+    });
+    expect(readStoredDocument(store, "profiles", "u_set")).toEqual({
+      id: "u_set",
+      profile: { name: "Ada", bio: "(none)" },
+    });
+  });
+
+  test("a row that does not parse under the current schema stays unchanged", () => {
+    const store = createStore();
+    store.collection("people", PeopleVersion1).insert({ id: "p_good", name: "good" });
+    const stale = '{"id":"p_stale","name":42}';
+    const malformed = "{not json";
+    const insertRaw = store.database.query(`INSERT INTO "people" (id, doc) VALUES (?, ?)`);
+    insertRaw.run("p_stale", stale);
+    insertRaw.run("p_malformed", malformed);
+
+    store.collection("people", PeopleVersion2, { onParseError: "skip" });
+    const storedText = (id: string): string =>
+      (store.database.query(`SELECT doc FROM "people" WHERE id = ?`).get(id) as { doc: string })
+        .doc;
+    expect(storedText("p_stale")).toBe(stale);
+    expect(storedText("p_malformed")).toBe(malformed);
+    expect(readStoredDocument(store, "people", "p_good")).toEqual({
+      id: "p_good",
+      name: "good",
+      role: "member",
+    });
+  });
+
+  test("a function default is called once per row and fixed in that row", () => {
+    const store = createStore();
+    store.collection("people", PeopleVersion1).insertMany([{ id: "p_1" }, { id: "p_2" }]);
+
+    const people = store.collection(
+      "people",
+      PeopleVersion1.extend({ token: z.string().default(() => crypto.randomUUID()) }),
+    );
+    const firstToken = (readStoredDocument(store, "people", "p_1") as { token: string }).token;
+    const secondToken = (readStoredDocument(store, "people", "p_2") as { token: string }).token;
+    expect(firstToken).toMatch(/^[0-9a-f-]{36}$/);
+    expect(secondToken).not.toBe(firstToken);
+    // Every read now returns the stored value instead of a fresh one.
+    expect(people.get("p_1")?.token).toBe(firstToken);
+    expect(people.get("p_1")?.token).toBe(firstToken);
+    expect(ids(people.find({ where: { token: firstToken } }))).toEqual(["p_1"]);
+  });
+
+  test("a unique index on a new field with a fixed default makes the open throw and roll back", () => {
+    const store = createStore();
+    store.collection("people", PeopleVersion1).insertMany([{ id: "p_1" }, { id: "p_2" }]);
+    const withCode = PeopleVersion1.extend({ code: z.string().default("none") });
+
+    expect(() =>
+      store.collection("people", withCode, { indexes: [{ fields: ["code"], unique: true }] }),
+    ).toThrow(/writing declared defaults into stored rows .* failed[\s\S]*unique index/);
+
+    // The failing batch wrote nothing, and the index the open created is gone.
+    expect(readStoredDocument(store, "people", "p_1")).toEqual({ id: "p_1", name: "" });
+    expect(readStoredDocument(store, "people", "p_2")).toEqual({ id: "p_2", name: "" });
+    const indexNames = store.database
+      .query(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'people'`)
+      .all() as Array<{ name: string }>;
+    expect(indexNames.map((index) => index.name)).not.toContain("idx_people_code");
+
+    // Without the unique declaration the same schema opens and fills both rows.
+    const people = store.collection("people", withCode);
+    expect(people.count({ code: "none" })).toBe(2);
+  });
+
+  test("a second open by a fresh connection writes 0 rows", () => {
+    withTemporaryDirectory((path) => {
+      const writer = createStore({ path });
+      writer.collection("people", PeopleVersion1).insertMany([{ id: "p_1" }, { id: "p_2" }]);
+      writer.close();
+
+      const firstOpen = createStore({ path });
+      firstOpen.collection("people", PeopleVersion2);
+      expect(readTotalChanges(firstOpen)).toBe(2);
+      firstOpen.close();
+
+      const secondOpen = createStore({ path });
+      secondOpen.collection("people", PeopleVersion2);
+      expect(readTotalChanges(secondOpen)).toBe(0);
+      secondOpen.close();
+    });
+  });
+
+  test("a reopen on the same connection does not backfill a cached path again; the next connection does", () => {
+    withTemporaryDirectory((path) => {
+      const store = createStore({ path });
+      store.collection("people", PeopleVersion2).insert({ id: "p_1" });
+      // A row without the key, written after the scan — what a process still on
+      // the old schema does during a rolling deploy.
+      store.database.run(
+        `INSERT INTO "people" (id, doc) VALUES ('p_late', '{"id":"p_late","name":""}')`,
+      );
+      const changesBeforeReopen = readTotalChanges(store);
+      const reopened = store.collection("people", PeopleVersion2);
+      // The binding cached `$.role`, so the reopen wrote nothing, and p_late — a
+      // row any backfill of `$.role` would fill — still lacks the key.
+      expect(readTotalChanges(store)).toBe(changesBeforeReopen);
+      expect(readStoredDocument(store, "people", "p_late")).toEqual({ id: "p_late", name: "" });
+      expect(reopened.count({ role: "member" })).toBe(1);
+      store.close();
+
+      const nextProcess = createStore({ path });
+      const people = nextProcess.collection("people", PeopleVersion2);
+      expect(readStoredDocument(nextProcess, "people", "p_late")).toEqual({
+        id: "p_late",
+        name: "",
+        role: "member",
+      });
+      expect(people.count({ role: "member" })).toBe(2);
+      nextProcess.close();
+    });
+  });
+
+  test("an open inside a transaction that rolls back caches nothing", () => {
+    const store = createStore();
+    store.collection("people", PeopleVersion1).insert({ id: "p_1" });
+    expect(() =>
+      store.transaction(() => {
+        store.collection("people", PeopleVersion2);
+        throw new Error("abandon the transaction");
+      }),
+    ).toThrow("abandon the transaction");
+    // The rollback took the backfill with it; the next open scans again.
+    expect(readStoredDocument(store, "people", "p_1")).toEqual({ id: "p_1", name: "" });
+    store.collection("people", PeopleVersion2);
+    expect(readStoredDocument(store, "people", "p_1")).toEqual({
+      id: "p_1",
+      name: "",
+      role: "member",
+    });
+  });
+
+  test("an extension adding a second field backfills only that field on reopen", () => {
+    const store = createStore();
+    store.collection("people", PeopleVersion1).insert({ id: "p_1" });
+    store.collection("people", PeopleVersion2);
+    store.collection("people", PeopleVersion2.extend({ active: z.boolean().default(true) }));
+    expect(readStoredDocument(store, "people", "p_1")).toEqual({
+      id: "p_1",
+      name: "",
+      role: "member",
+      active: true,
     });
   });
 });

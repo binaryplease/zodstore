@@ -77,6 +77,8 @@ interface SchemaDefinition {
   rest?: unknown;
   /** The schema an object's undeclared keys are parsed against — `.catchall()`. */
   catchall?: unknown;
+  /** Zod 3's policy for undeclared object keys: `strip`, `strict` or `passthrough`. */
+  unknownKeys?: unknown;
 }
 
 /** A schema's definition object, or `undefined` for anything that is not one. */
@@ -310,6 +312,94 @@ export function readDeclaredFieldNames(schema: unknown, depth = 0): string[] {
 
   const inner = innerDeclaredSchema(schema);
   return inner === undefined ? [] : readDeclaredFieldNames(inner, depth + 1);
+}
+
+/**
+ * The fields of a schema that is one **closed** object, or `undefined` for
+ * anything else. `update` merges a nested patch key by key only into such an
+ * object (#12), and replaces every other value wholesale.
+ *
+ * Closed means the stored key set is the schema's declared fields and nothing
+ * else. An object that keeps undeclared keys — `.passthrough()` (`.loose()`) or
+ * a `.catchall()` — is not closed: its extra keys are caller data, and a merge
+ * could only ever add to them, so a patch could never remove one. A record, a
+ * union and an intersection are not one closed object either. Zod 4 marks the
+ * difference with `catchall` (absent, or `never` for `.strict()`); Zod 3 gives
+ * every object a `ZodNever` catchall and keeps the policy in `unknownKeys`.
+ *
+ * The wrappers followed are the ones `readObjectShape` follows, through
+ * `innerDeclaredSchema`, so `.default()`, `.nullable()` and `z.lazy()` do not
+ * hide a closed object.
+ */
+export function readClosedObjectShape(
+  schema: unknown,
+  depth = 0,
+): Record<string, z.ZodType> | undefined {
+  if (depth >= MAX_WRAPPER_DEPTH) return undefined;
+  const definition = readDefinition(schema);
+  const shape = (schema as { shape?: Record<string, z.ZodType> } | undefined)?.shape;
+  if (typeof shape === "object" && shape !== null) {
+    if (definition?.unknownKeys === "passthrough") return undefined;
+    const catchall = readDefinition(definition?.catchall);
+    if (catchall === undefined) return shape;
+    const catchallTag = schemaTag(catchall);
+    return catchallTag === "never" || catchallTag === "ZodNever" ? shape : undefined;
+  }
+  if (compositeBranches(definition) !== undefined) return undefined;
+  const inner = innerDeclaredSchema(schema);
+  return inner === undefined ? undefined : readClosedObjectShape(inner, depth + 1);
+}
+
+/**
+ * Every field path a schema declares a default at, as segment lists, for the
+ * backfill a collection runs when it is opened (#4).
+ *
+ * The walk reads declared object shapes only, through the same wrappers
+ * `readObjectShape` follows, and lists a field when `hasDeclaredDefault` says it
+ * supplies a value of its own. It then descends into that field's own declared
+ * shape, whether or not the field has a default: a parent without one is present
+ * on every row that parses, so its members can still be missing. A parent is
+ * listed before its members, so a caller filling paths in order writes a missing
+ * parent whole before it looks below it.
+ *
+ * It does not descend into containers (an array's elements, a record's values,
+ * a tuple, a `.catchall()`): a where-clause cannot address a member inside one,
+ * and agreement between SQL-side filters and reads is what the backfill is for.
+ * It does not follow a union or an intersection either, because `readObjectShape`
+ * answers `"opaque"` for those and there is no one shape to list.
+ *
+ * Segments are returned as written in the schema. Which of them can become a
+ * JSON path is the caller's decision, because the caller owns the path syntax.
+ */
+export function readDefaultedFieldPaths(schema: unknown): string[][] {
+  const paths: string[][] = [];
+  collectDefaultedFieldPaths(schema, [], new Set(), paths);
+  return paths;
+}
+
+/**
+ * One step of `readDefaultedFieldPaths`. `walkedShapes` ends a self-referential
+ * schema, and the prefix length bound ends a `z.lazy()` that builds a new shape
+ * on every call, which no identity check can catch.
+ */
+function collectDefaultedFieldPaths(
+  schema: unknown,
+  prefix: readonly string[],
+  walkedShapes: Set<object>,
+  paths: string[][],
+): void {
+  if (prefix.length >= MAX_WRAPPER_DEPTH) return;
+  const reading = readObjectShape(schema);
+  if (reading.kind !== "declared" || walkedShapes.has(reading.shape)) return;
+  walkedShapes.add(reading.shape);
+  for (const [fieldName, fieldSchema] of Object.entries(reading.shape)) {
+    const fieldPath = [...prefix, fieldName];
+    if (hasDeclaredDefault(fieldSchema)) paths.push(fieldPath);
+    collectDefaultedFieldPaths(fieldSchema, fieldPath, walkedShapes, paths);
+  }
+  // A shape reached again on a sibling path is listed again there: the memo only
+  // stops a shape from being re-entered below itself.
+  walkedShapes.delete(reading.shape);
 }
 
 /**

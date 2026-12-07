@@ -9,6 +9,71 @@ was nothing to name, so "which docstore is this?" could only be answered by
 diffing trees (F008). Releases from `0.4.2` on are published to npm as
 `@binaryplease/zodstore`.
 
+## 0.6.0 — 2026-12-07
+
+### Fixed
+
+- **Filters, counts, deletes and sorts now agree with reads after a schema
+  extension.** A field added by an extended schema was missing from every row
+  written before it, so `json_extract` read SQL `NULL` where `get()` read the
+  declared default. `find`, `findOne`, `count`, `deleteMany` and `orderBy` acted
+  on a different set of rows than reads showed, and `deleteMany({ role: { ne:
+  "member" } })` deleted a row that reads as `"member"`
+  ([#4](https://github.com/binaryplease/zodstore/issues/4)).
+
+  Opening a collection now writes each declared default into the stored rows
+  that lack its key. It only adds missing keys: an existing value, a stored
+  `null` included, is never overwritten; a key the schema no longer declares is
+  never removed; a parent stored as `null` stays `null`; and a row that does not
+  parse under the current schema is left unchanged. The query compiler is
+  unchanged, so expression indexes still serve these filters.
+
+  ```ts
+  store.collection("people", version1).insert({ id: "p_old", name: "old" });
+  const people = store.collection("people", version2); // adds role, default "member"
+  people.count({ role: "member" });
+  // was: 0 — p_old reads as "member" but stored no role
+  // now: 1
+  ```
+
+  Four effects are visible to a caller:
+
+  - Opening a collection takes the write lock, once per batch of 1,000 rows,
+    when stored rows lack a declared key. An open takes no lock only when no row
+    lacks one. A row the backfill leaves unchanged (a parent stored as `null`, a
+    row that does not parse, a default that does not read back) still lacks the
+    key, so every open on a new connection takes the lock for it again.
+  - A function default, such as `.default(() => crypto.randomUUID())` or
+    `.default(() => new Date())`, is called once per row at backfill and its
+    value is stored. Before, every read of a row that lacked the key produced a
+    new value.
+  - A `unique` index on a newly added field with a fixed default makes the open
+    throw once two or more existing rows would receive that default. The
+    failing batch rolls back and the indexes that open created are dropped.
+  - During a rolling deploy, a process still on the old schema can write rows
+    without the new key after the scan. The next open by a process on the new
+    schema fills them. A reopen on the same connection does not rescan: it
+    remembers in memory which paths it has backfilled for a table.
+
+- **A nested `undefined` in an `update` patch no longer resets the stored
+  field.** The strip that treats an `undefined` patch key as "not supplied" was
+  one level deep, and the merge was a shallow spread, so `update(id, { profile:
+  { name, bio: undefined } })` replaced the stored `profile` and reset `bio` to
+  its default ([#12](https://github.com/binaryplease/zodstore/issues/12)).
+
+  `update` now merges a nested plain object into the stored one wherever the
+  schema declares that field as a closed object, and skips `undefined` at every
+  depth. Arrays are replaced wholesale, an explicit `null` still sets `null`,
+  and the merged document still goes through `schema.parse`. This also changes
+  the result for a nested key the patch omits entirely: `update(id, { profile:
+  { name } })` used to reset every other member of `profile` to its default,
+  and now keeps their stored values. Use `replace` for the wholesale form.
+
+  A `z.record()`, a `.passthrough()` or `.catchall()` object, a union and an
+  intersection are still replaced wholesale, as before. Their keys are caller
+  data, so a merge could only add keys and `update(id, { permissions: { read:
+  true } })` could never revoke a stored `admin: true`.
+
 ## 0.5.0 — 2026-09-17
 
 ### Fixed
