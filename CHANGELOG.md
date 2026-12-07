@@ -9,6 +9,61 @@ was nothing to name, so "which docstore is this?" could only be answered by
 diffing trees (F008). Releases from `0.4.2` on are published to npm as
 `@binaryplease/zodstore`.
 
+## Unreleased
+
+### Fixed
+
+- **Opening a collection takes no write lock for rows the backfill cannot
+  fill.** A row the open-time backfill leaves unchanged — a parent stored as
+  `null` under a nested default, a row that does not parse under the current
+  schema, a row whose filled default does not read back, such as a
+  `z.date()` default — matched the backfill's probe on every open. Every open
+  on a new connection then took the write lock for it, and threw after
+  `busyTimeoutMs` while another connection held the lock
+  ([#21](https://github.com/binaryplease/zodstore/issues/21)).
+
+  The backfill now reads each batch of candidate rows without a lock and takes
+  `BEGIN IMMEDIATE` only for a batch that holds a row to rewrite. Inside that
+  transaction it reads those rows again, so a row changed in the meantime is
+  filled from its current text. Rows the backfill can fill still take the
+  write lock while they are written.
+
+- **The open-time backfill keeps every stored key and value as stored.** It
+  parsed a row with `JSON.parse`, added the missing keys and wrote the whole
+  row back with `JSON.stringify`, which rounds an integer above 2^53
+  (`12345678901234567890` became `12345678901234567000`) and keeps only the
+  last of two duplicate keys. Only rows written outside zodstore (raw SQL,
+  another language, an import) hold such values
+  ([#22](https://github.com/binaryplease/zodstore/issues/22)).
+
+  The backfill now adds each missing key with SQLite's `json_insert`, path and
+  value bound as parameters, so the rest of the stored text stays as it was.
+  `insert`, `update` and `replace` still serialise with `JSON.stringify`.
+
+- **`update`'s patch type accepts a nested patch that leaves out members of a
+  closed object, `ref()` members included.** The patch was typed
+  `Partial<TInput>`, partial at the top level only, so `update("u1", {
+  profile: { name: "renamed" } })` failed `tsc` with TS2741 when `profile`
+  declares a `ref()` member, although the deep merge from 0.6.0 keeps the
+  stored reference ([#23](https://github.com/binaryplease/zodstore/issues/23)).
+
+  The patch type is now `UpdatePatch<TSchema>`, exported from the package and
+  read from the schema type on both Zod majors. A field the schema declares as
+  a closed object, under any wrapper (`.nullable()`, `.default()`,
+  `.transform()`, `.pipe()`, `.brand()`, `z.lazy()`), takes a nested patch at
+  every depth. A record, a `.passthrough()` or `.catchall()` object, a union,
+  an intersection and an array are replaced wholesale and still take a
+  complete value. `Collection` gains a third type parameter for the patch,
+  which defaults to `Partial<TInput>`, so a `Collection<TInput, TDocument>`
+  annotation keeps compiling.
+
+- **A failed cleanup `DROP INDEX` after a failed backfill is covered by a
+  regression test.** 0.6.0 already keeps the backfill's error when dropping the
+  open's indexes fails too, and names the failed drop in it; no test exercised
+  that path. The new test makes both fail on `SQLITE_BUSY` in one open and
+  asserts the error. Behaviour is unchanged
+  ([#24](https://github.com/binaryplease/zodstore/issues/24)).
+
 ## 0.6.0 — 2026-12-07
 
 ### Fixed
@@ -42,7 +97,9 @@ diffing trees (F008). Releases from `0.4.2` on are published to npm as
     when stored rows lack a declared key. An open takes no lock only when no row
     lacks one. A row the backfill leaves unchanged (a parent stored as `null`, a
     row that does not parse, a default that does not read back) still lacks the
-    key, so every open on a new connection takes the lock for it again.
+    key, so in 0.6.0 every open on a new connection takes the lock for it again.
+    The Unreleased section above removes that lock: such a row no longer takes
+    it ([#21](https://github.com/binaryplease/zodstore/issues/21)).
   - A function default, such as `.default(() => crypto.randomUUID())` or
     `.default(() => new Date())`, is called once per row at backfill and its
     value is stored. Before, every read of a row that lacked the key produced a

@@ -52,6 +52,7 @@ export type {
   QueryOptions,
   SortDirection,
   SqlParameter,
+  UpdatePatch,
   ValueAtPath,
   Where,
 } from "./types.ts";

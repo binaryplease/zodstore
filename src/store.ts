@@ -6,6 +6,7 @@ import {
   createCollection,
   resolveMaxRows,
 } from "./collection.ts";
+import type { UpdatePatch } from "./types.ts";
 
 /**
  * WAL checkpoint modes, in ascending order of aggressiveness. `PASSIVE` copies
@@ -117,7 +118,7 @@ export interface DocStore {
     name: string,
     schema: TSchema,
     options?: CollectionOptions,
-  ): Collection<z.input<TSchema>, z.output<TSchema>>;
+  ): Collection<z.input<TSchema>, z.output<TSchema>, UpdatePatch<TSchema>>;
   /**
    * Run a function inside a single SQLite transaction. The work is committed on
    * return and rolled back if the function throws.
@@ -291,7 +292,7 @@ export function createStore(options: StoreOptions = {}): DocStore {
     name: string,
     schema: TSchema,
     collectionOptions?: CollectionOptions,
-  ): Collection<z.input<TSchema>, z.output<TSchema>> {
+  ): Collection<z.input<TSchema>, z.output<TSchema>, UpdatePatch<TSchema>> {
     // The store's ceiling is the default for every collection it opens; a
     // collection that names its own — including `null` — keeps it, which `??`
     // would not honour.
