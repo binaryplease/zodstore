@@ -8,6 +8,7 @@ import {
   exportTableBindings,
   importTableBindings,
 } from "./collection.ts";
+import type { UpdatePatch } from "./types.ts";
 import {
   compileSynchronous,
   type DocStore,
@@ -35,7 +36,7 @@ export interface AttachedStore {
     name: string,
     schema: TSchema,
     options?: CollectionOptions,
-  ): Collection<z.input<TSchema>, z.output<TSchema>>;
+  ): Collection<z.input<TSchema>, z.output<TSchema>, UpdatePatch<TSchema>>;
 }
 
 /**

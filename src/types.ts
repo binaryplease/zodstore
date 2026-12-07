@@ -175,6 +175,130 @@ export interface QueryOptions<TDocument> {
   offset?: number;
 }
 
+/**
+ * The input type of a Zod schema, read from the schema type itself: Zod 4
+ * carries it at `_zod.input`, Zod 3 at `_input`. Reading it structurally keeps
+ * {@link UpdatePatch} correct on both declared peer majors.
+ */
+type SchemaInput<TSchema> = TSchema extends { _zod: { input: infer Input } }
+  ? Input
+  : TSchema extends { _input: infer Input }
+    ? Input
+    : unknown;
+
+/**
+ * The schema one wrapper wraps, or `never` when the schema is not a wrapper. It
+ * follows the same keys, in the same order, as `innerDeclaredSchema` in
+ * `src/schema-shape.ts`: `innerType` (`.optional()`, `.nullable()`,
+ * `.default()`, `.catch()`, `.readonly()`), `in` (`.pipe()`, and `.transform()`
+ * in Zod 4), `schema` (Zod 3's `.transform()` and `.refine()`), Zod 3's
+ * `ZodBranded`, and `getter` (`z.lazy()`). A union, an intersection, a record
+ * and an array are not wrappers.
+ */
+type WrappedSchema<TSchema> = TSchema extends { _zod: { def: infer Definition } }
+  ? Definition extends { innerType: infer Inner }
+    ? Inner
+    : Definition extends { in: infer Inner }
+      ? Inner
+      : Definition extends { getter: () => infer Inner }
+        ? Inner
+        : never
+  : TSchema extends { _def: infer Definition }
+    ? Definition extends { innerType: infer Inner }
+      ? Inner
+      : Definition extends { in: infer Inner }
+        ? Inner
+        : Definition extends { schema: infer Inner }
+          ? Inner
+          : Definition extends { typeName: infer TypeName; type: infer Inner }
+            ? `${TypeName & string}` extends "ZodBranded"
+              ? Inner
+              : never
+            : Definition extends { getter: () => infer Inner }
+              ? Inner
+              : never
+    : never;
+
+/** How many wrappers {@link ObjectSchema} looks through, as `MAX_WRAPPER_DEPTH` does at runtime. */
+type WrapperDepthBudget = [unknown, unknown, unknown, unknown, unknown, unknown, unknown, unknown];
+
+/**
+ * The object schema under a schema's wrappers, or `never` when there is none.
+ * Both majors' `ZodObject` expose their fields at `shape`.
+ */
+type ObjectSchema<TSchema, TDepth extends unknown[] = WrapperDepthBudget> = TSchema extends {
+  shape: object;
+}
+  ? TSchema
+  : TDepth extends [unknown, ...infer TRemaining extends unknown[]]
+    ? ObjectSchema<WrappedSchema<TSchema>, TRemaining>
+    : never;
+
+/**
+ * Whether an object's input type takes keys it does not declare: a
+ * `.passthrough()` object and a `.catchall()` object carry a string index
+ * signature, a closed one does not.
+ */
+type TakesUndeclaredKeys<TInput> = string extends keyof TInput ? true : false;
+
+/**
+ * The closed object schema under a field's wrappers, or `never` — the type-level
+ * reading of `readClosedObjectShape`, which decides where `update` merges.
+ */
+type ClosedObjectSchema<TSchema> =
+  ObjectSchema<TSchema> extends infer TObject
+    ? [TObject] extends [never]
+      ? never
+      : TakesUndeclaredKeys<SchemaInput<TObject>> extends true
+        ? never
+        : TObject
+    : never;
+
+/**
+ * Every key of an object's input, optional, each typed by {@link FieldPatch}
+ * when the object declares it. A key the object does not declare — under a
+ * `.passthrough()` document — keeps its input type.
+ */
+type ObjectPatch<TInput, TShape> = {
+  [Key in keyof TInput]?: Key extends keyof TShape ? FieldPatch<TShape[Key]> : TInput[Key];
+};
+
+/**
+ * What an `update` patch may hold for one field. Where the schema declares the
+ * field as a closed object, under any wrappers, the patch may name any subset of
+ * its members, `ref()` members included, because `update` merges it into the
+ * stored object; the wrappers' own values (`null` under `.nullable()`) stay
+ * allowed. Any other field takes its full input type, because `update`
+ * replaces it wholesale: a record, a `.passthrough()` or `.catchall()` object, a
+ * union, an intersection, an array, a scalar.
+ */
+type FieldPatch<TFieldSchema> =
+  ClosedObjectSchema<TFieldSchema> extends infer TObject
+    ? [TObject] extends [never]
+      ? SchemaInput<TFieldSchema>
+      : TObject extends { shape: infer TShape }
+        ?
+            | Exclude<SchemaInput<TFieldSchema>, object>
+            | ObjectPatch<SchemaInput<TObject>, TShape>
+        : never
+    : never;
+
+/**
+ * The patch `update` accepts for a collection of this schema (#23). Every
+ * top-level key is optional, and a field the schema declares as a closed object
+ * takes a nested patch, at every depth, that may leave out any of its members —
+ * the same rule the runtime deep merge applies. A schema with no object at its
+ * top takes `Partial` of its input, as `update` did before.
+ */
+export type UpdatePatch<TSchema> =
+  ObjectSchema<TSchema> extends infer TObject
+    ? [TObject] extends [never]
+      ? Partial<SchemaInput<TSchema>>
+      : TObject extends { shape: infer TShape }
+        ? ObjectPatch<SchemaInput<TSchema>, TShape>
+        : never
+    : never;
+
 /** Declaration of a single expression index over one or more document fields. */
 export interface IndexDefinition {
   /** Dotted field paths to index, e.g. `["status"]` or `["address.city"]`. */

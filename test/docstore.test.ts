@@ -29,6 +29,7 @@ import {
   ref,
   type SqlParameter,
   transactionAcross,
+  type UpdatePatch,
 } from "../src/index.ts";
 // Not part of the published surface — `src/index.ts` deliberately does not
 // re-export it, because it describes the where-grammar rather than the library
@@ -1276,16 +1277,129 @@ describe("a nested patch merges, and a nested undefined is not supplied (F049, #
       }),
     );
     teams.insert({ id: "t_1", lead: { name: "Ada", managerId: "user_babbage" } });
-    // `Partial<TInput>` is shallow, so its type still asks for the defaultless
-    // nested reference; the cast states a patch the runtime merge accepts.
-    type TeamPatch = Parameters<typeof teams.update>[1];
-    teams.update("t_1", { lead: { name: "Ada Lovelace" } } as TeamPatch);
+    teams.update("t_1", { lead: { name: "Ada Lovelace" } });
     expect(teams.get("t_1")?.lead).toEqual({ name: "Ada Lovelace", managerId: "user_babbage" });
-    teams.update("t_1", { lead: { managerId: undefined } } as unknown as TeamPatch);
+    teams.update("t_1", { lead: { managerId: undefined } });
     expect(teams.get("t_1")?.lead.managerId).toBe("user_babbage");
     // Naming a value still sets it, `null` included.
-    teams.update("t_1", { lead: { managerId: null } } as TeamPatch);
+    teams.update("t_1", { lead: { managerId: null } });
     expect(teams.get("t_1")?.lead.managerId).toBeNull();
+  });
+
+  // #23: the patch type was `Partial<TInput>`, partial at the top level only,
+  // so a nested patch that left out a `ref()` member failed `tsc` (TS2741)
+  // although the deep merge keeps the stored reference. This test compiles only
+  // while the type accepts it, so `mise run ci` is the assertion as much as the
+  // `expect` is.
+  test("the patch type accepts a nested patch that leaves out a ref() member (#23)", () => {
+    const store = createStore();
+    const schema = z.object({
+      id: z.string(),
+      profile: z
+        .object({ name: z.string().default(""), bio: z.string().default(""), teamId: ref("team") })
+        .default({ name: "", bio: "", teamId: "team_0" }),
+    });
+    const users = store.collection("users", schema);
+    users.insert({ id: "u1", profile: { name: "a", bio: "b", teamId: "team_1" } });
+    users.update("u1", { profile: { name: "renamed" } });
+    expect(users.get("u1")).toEqual({
+      id: "u1",
+      profile: { name: "renamed", bio: "b", teamId: "team_1" },
+    });
+  });
+
+  test("the patch type is partial through nullable, transformed and nested closed objects, on both peer majors", () => {
+    const store = createStore();
+    const accounts = store.collection(
+      "accounts",
+      z.object({
+        id: z.string(),
+        owner: z
+          .object({ name: z.string().default(""), teamId: ref("team") })
+          .nullable()
+          .default(null),
+        billing: z
+          .object({
+            plan: z.string().default("free"),
+            address: z
+              .object({ city: z.string().default(""), countryId: ref("country") })
+              .default({ city: "", countryId: "country_0" }),
+          })
+          .transform((billing) => billing)
+          .default({ plan: "free", address: { city: "", countryId: "country_0" } }),
+      }),
+    );
+    accounts.insert({
+      id: "a1",
+      owner: { name: "Ada", teamId: "team_1" },
+      billing: { plan: "pro", address: { city: "London", countryId: "country_uk" } },
+    });
+    accounts.update("a1", { owner: { name: "Ada Lovelace" } });
+    accounts.update("a1", { billing: { address: { city: "Paris" } } });
+    expect(accounts.get("a1")).toEqual({
+      id: "a1",
+      owner: { name: "Ada Lovelace", teamId: "team_1" },
+      billing: { plan: "pro", address: { city: "Paris", countryId: "country_uk" } },
+    });
+    // The wrapper's own value is still a valid patch.
+    accounts.update("a1", { owner: null });
+    expect(accounts.get("a1")?.owner).toBeNull();
+
+    // The patch type reads the schema type, so it holds for a Zod 3 schema too.
+    const legacySchema = zodThree.object({
+      id: zodThree.string(),
+      owner: zodThree
+        .object({ name: zodThree.string().default(""), teamId: zodThree.string() })
+        .nullable()
+        .default(null),
+    });
+    const legacyPatch: UpdatePatch<typeof legacySchema> = { owner: { name: "Ada" } };
+    expect(legacyPatch.owner).toEqual({ name: "Ada" });
+  });
+
+  test("the patch type still asks for a complete value where update replaces wholesale", () => {
+    const schema = z.object({
+      id: z.string(),
+      permissions: z.record(z.string(), z.boolean()).default({}),
+      loose: z
+        .object({ tag: z.string().default(""), teamId: ref("team") })
+        .passthrough()
+        .default({ tag: "", teamId: "team_0" }),
+      extra: z
+        .object({ tag: z.string().default(""), teamId: ref("team") })
+        .catchall(z.string())
+        .default({ tag: "", teamId: "team_0" }),
+      role: z
+        .union([z.object({ kind: z.literal("admin"), teamId: ref("team") }), z.object({ kind: z.literal("user") })])
+        .default({ kind: "user" }),
+      membership: z
+        .intersection(z.object({ teamId: ref("team") }), z.object({ name: z.string().default("") }))
+        .default({ teamId: "team_0", name: "" }),
+      members: z.array(z.object({ teamId: ref("team") })).default([]),
+    });
+    type Patch = UpdatePatch<typeof schema>;
+    const incomplete: Patch[] = [
+      // @ts-expect-error a record's values keep their type
+      { permissions: { admin: "yes" } },
+      // @ts-expect-error a .passthrough() object is replaced, so its ref() is required
+      { loose: { tag: "x" } },
+      // @ts-expect-error a .catchall() object is replaced, so its ref() is required
+      { extra: { tag: "x" } },
+      // @ts-expect-error a union is replaced, so the chosen variant must be complete
+      { role: { kind: "admin" } },
+      // @ts-expect-error an intersection is replaced, so its ref() is required
+      { membership: { name: "x" } },
+      // @ts-expect-error an array element is replaced, so its ref() is required
+      { members: [{}] },
+    ];
+    const complete: Patch[] = [
+      { permissions: { read: true } },
+      { loose: { tag: "x", teamId: "team_1" } },
+      { role: { kind: "admin", teamId: "team_1" } },
+      { membership: { teamId: "team_1" } },
+    ];
+    expect(incomplete).toHaveLength(6);
+    expect(complete).toHaveLength(4);
   });
 
   test("a patch object over a stored null is written with its undefined keys dropped", () => {
@@ -1731,6 +1845,253 @@ describe("an open backfills declared defaults (F041, #4)", () => {
     // Without the unique declaration the same schema opens and fills both rows.
     const people = store.collection("people", withCode);
     expect(people.count({ code: "none" })).toBe(2);
+  });
+
+  // #24 (audit NST20656, finding 4): the open drops the indexes it created when
+  // the backfill fails, and a drop that fails too must not replace the backfill's
+  // error. Both fail here on `SQLITE_BUSY`. The open calls the function default
+  // when it reads which fields declare defaults (`readBackfillPaths`), after it
+  // has created the index and before the backfill takes the write lock; once the
+  // index exists, the default has a second connection take that lock.
+  test("a failing cleanup DROP INDEX after a failed backfill keeps the backfill error and names the drop (#24)", () => {
+    withTemporaryDirectory((path) => {
+      const writer = createStore({ path });
+      writer.collection("people", PeopleVersion1).insert({ id: "p_1", name: "one" });
+      writer.close();
+
+      const lockHolder = new Database(path);
+      let lockTaken = false;
+      const takeLockOnceIndexExists = (): void => {
+        if (lockTaken) return;
+        const index = lockHolder
+          .query(`SELECT 1 AS found FROM sqlite_master WHERE type = 'index' AND name = ?`)
+          .get("idx_people_code");
+        if (index === null) return;
+        lockHolder.run("BEGIN IMMEDIATE");
+        lockTaken = true;
+      };
+      const withCode = PeopleVersion1.extend({
+        code: z.string().default(() => {
+          takeLockOnceIndexExists();
+          return "none";
+        }),
+      });
+
+      const store = createStore({ path, busyTimeoutMs: 50 });
+      let thrown: unknown;
+      try {
+        store.collection("people", withCode, { indexes: ["code"] });
+      } catch (error) {
+        thrown = error;
+      }
+      expect(lockHolder.inTransaction).toBe(true);
+      lockHolder.run("ROLLBACK");
+
+      expect(thrown).toBeInstanceOf(Error);
+      const message = (thrown as Error).message;
+      // The backfill's error, with the backfill's own failure as its cause…
+      expect(message).toStartWith(
+        `collection("people"): writing declared defaults into stored rows that lack their keys failed`,
+      );
+      expect(((thrown as Error).cause as Error).message).toBe("database is locked");
+      // …and the failed drop named in it rather than thrown in its place.
+      expect(message).toContain(
+        "dropping the indexes this open created failed too, so they may still be in the file " +
+          "(drop: database is locked)",
+      );
+      const indexNames = store.database
+        .query(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'people'`)
+        .all() as Array<{ name: string }>;
+      expect(indexNames.map((index) => index.name)).toContain("idx_people_code");
+      expect(readStoredDocument(store, "people", "p_1")).toEqual({ id: "p_1", name: "one" });
+
+      // With the lock released, the same open succeeds and fills the row.
+      expect(store.collection("people", withCode, { indexes: ["code"] }).count({ code: "none" })).toBe(1);
+      store.close();
+      lockHolder.close();
+    });
+  });
+
+  // #21 (audit NST20656, finding 2): a candidate row the backfill never writes
+  // matched the probe on every open, and every open took the write lock for it,
+  // so it failed after `busyTimeoutMs` while another connection wrote. Each kind
+  // of such row is opened here while a second connection holds the write lock.
+  test("an open whose candidate rows cannot be filled takes no write lock (#21)", () => {
+    withTemporaryDirectory((path) => {
+      const ProfilesVersion1 = z.object({
+        id: z.string(),
+        profile: z.object({ name: z.string().default("") }).nullable().default(null),
+      });
+      const ProfilesVersion2 = z.object({
+        id: z.string(),
+        profile: z
+          .object({ name: z.string().default(""), bio: z.string().default("(none)") })
+          .nullable()
+          .default(null),
+      });
+      const EventsVersion1 = z.object({ id: z.string(), title: z.string().default("") });
+      const EventsVersion2 = EventsVersion1.extend({ at: z.date().default(() => new Date()) });
+
+      const writer = createStore({ path });
+      writer.collection("profiles", ProfilesVersion1).insert({ id: "u_null", profile: null });
+      writer.collection("people", PeopleVersion1);
+      writer.database.run(
+        `INSERT INTO "people" (id, doc) VALUES ('p_stale', '{"id":"p_stale","name":42}')`,
+      );
+      writer.collection("events", EventsVersion1).insert({ id: "e_1", title: "launch" });
+      writer.close();
+
+      const storedTexts = (store: DocStore): string[] =>
+        ["profiles", "people", "events"].map(
+          (table) =>
+            (store.database.query(`SELECT doc FROM "${table}"`).get() as { doc: string }).doc,
+        );
+
+      const lockHolder = new Database(path);
+      lockHolder.run("BEGIN IMMEDIATE");
+      const busyTimeoutMs = 2_000;
+      const store = createStore({ path, busyTimeoutMs });
+      const textsBefore = storedTexts(store);
+      try {
+        const openings: Array<() => unknown> = [
+          // A parent stored as null under a nested default.
+          () => store.collection("profiles", ProfilesVersion2),
+          // A row that does not parse under the current schema.
+          () => store.collection("people", PeopleVersion2, { onParseError: "skip" }),
+          // A default whose filled value does not read back.
+          () => store.collection("events", EventsVersion2),
+        ];
+        for (const open of openings) {
+          const startedAt = performance.now();
+          expect(open).not.toThrow();
+          expect(performance.now() - startedAt).toBeLessThan(busyTimeoutMs / 2);
+        }
+      } finally {
+        lockHolder.run("ROLLBACK");
+        lockHolder.close();
+      }
+      expect(storedTexts(store)).toEqual(textsBefore);
+      expect(readTotalChanges(store)).toBe(0);
+      store.close();
+    });
+  });
+
+  // #22 (audit NST20656, finding 3): the backfill re-serialised the whole row
+  // with `JSON.stringify`, which rounds an integer above 2^53 and keeps only the
+  // last of two duplicate keys, in rows no caller wrote to. It now adds only the
+  // missing key to the stored text.
+  test("the backfill adds only the missing key and keeps the rest of the stored text (#22)", () => {
+    const store = createStore();
+    store.collection("people", z.object({ id: z.string(), n: z.number().default(0) }));
+    const insertRaw = store.database.query(`INSERT INTO "people" (id, doc) VALUES (?, ?)`);
+    insertRaw.run("a", '{"id":"a","n":1,"extra":12345678901234567890}');
+    insertRaw.run("b", '{"id":"b","n":1,"dup":1,"dup":2}');
+
+    const people = store.collection(
+      "people",
+      z.object({
+        id: z.string(),
+        n: z.number().default(0),
+        role: z.enum(["member", "admin"]).default("member"),
+      }),
+    );
+    const storedText = (id: string): string =>
+      (store.database.query(`SELECT doc FROM "people" WHERE id = ?`).get(id) as { doc: string })
+        .doc;
+    expect(storedText("a")).toBe('{"id":"a","n":1,"extra":12345678901234567890,"role":"member"}');
+    expect(storedText("b")).toBe('{"id":"b","n":1,"dup":1,"dup":2,"role":"member"}');
+    expect(people.count({ role: "member" })).toBe(2);
+  });
+
+  // Review NST20692, finding 1: `JSON.parse` keeps the last of two duplicate
+  // keys and `json_insert` follows the first. With the first `profile` stored as
+  // null, `json_insert` added nothing, the unchanged text was still written
+  // under the write lock, and the row matched again on every open — #21's
+  // failure, reached through a #22 row.
+  test("a row whose duplicate key hides the missing one from SQLite takes no write lock (#21, #22)", () => {
+    withTemporaryDirectory((path) => {
+      const ProfilesVersion2 = z.object({
+        id: z.string(),
+        profile: z
+          .object({ name: z.string().default(""), bio: z.string().default("(none)") })
+          .nullable()
+          .default(null),
+      });
+      const duplicateText = '{"id":"u1","profile":null,"profile":{"name":"x"}}';
+      const writer = createStore({ path });
+      writer.database.run(`CREATE TABLE "profiles" (id TEXT PRIMARY KEY, doc TEXT NOT NULL)`);
+      writer.database.query(`INSERT INTO "profiles" (id, doc) VALUES (?, ?)`).run("u1", duplicateText);
+      writer.close();
+
+      // Two opens, each on a fresh connection: the row still matches the
+      // candidate query on the second, and it still takes no lock there.
+      for (const freshConnection of ["first", "second"]) {
+        const lockHolder = new Database(path);
+        lockHolder.run("BEGIN IMMEDIATE");
+        const store = createStore({ path, busyTimeoutMs: 2_000 });
+        try {
+          expect(() => store.collection("profiles", ProfilesVersion2), freshConnection).not.toThrow();
+          expect(readTotalChanges(store)).toBe(0);
+          expect(
+            (store.database.query(`SELECT doc FROM "profiles"`).get() as { doc: string }).doc,
+          ).toBe(duplicateText);
+        } finally {
+          lockHolder.run("ROLLBACK");
+          lockHolder.close();
+          store.close();
+        }
+      }
+    });
+  });
+
+  // Review NST20692, finding 2: a row is read without a lock and read again
+  // under it. A row changed in between is filled from its new text, a row
+  // deleted in between is skipped, and a new text SQLite refuses as JSON (here
+  // nested past SQLite's 1,000-level limit, which `JSON.parse` reads) is left as
+  // it is instead of making `json_insert` throw and fail the open.
+  test("a row changed or deleted between the unlocked read and the write lock is re-read under the lock", () => {
+    withTemporaryDirectory((path) => {
+      const writer = createStore({ path });
+      writer.collection("people", PeopleVersion1).insertMany([
+        { id: "p_changed", name: "one" },
+        { id: "p_deep", name: "two" },
+        { id: "p_deleted", name: "three" },
+      ]);
+      writer.close();
+
+      const deepText = `{"id":"p_deep","name":"two","nested":${"[".repeat(1_100)}${"]".repeat(1_100)}}`;
+      const otherConnection = new Database(path);
+      let changed = false;
+      // A top-level refinement runs when a whole stored row is parsed, which
+      // the open first does in the unlocked batch read.
+      const schema = PeopleVersion2.superRefine(() => {
+        if (changed) return;
+        changed = true;
+        otherConnection.run(
+          `UPDATE "people" SET doc = '{"id":"p_changed","name":"changed"}' WHERE id = 'p_changed'`,
+        );
+        otherConnection.query(`UPDATE "people" SET doc = ? WHERE id = 'p_deep'`).run(deepText);
+        otherConnection.run(`DELETE FROM "people" WHERE id = 'p_deleted'`);
+      });
+
+      const store = createStore({ path });
+      try {
+        expect(() => store.collection("people", schema)).not.toThrow();
+        expect(changed).toBe(true);
+        const storedText = (id: string): string | null =>
+          (
+            store.database.query(`SELECT doc FROM "people" WHERE id = ?`).get(id) as {
+              doc: string;
+            } | null
+          )?.doc ?? null;
+        expect(storedText("p_changed")).toBe('{"id":"p_changed","name":"changed","role":"member"}');
+        expect(storedText("p_deep")).toBe(deepText);
+        expect(storedText("p_deleted")).toBeNull();
+      } finally {
+        otherConnection.close();
+        store.close();
+      }
+    });
   });
 
   test("a second open by a fresh connection writes 0 rows", () => {

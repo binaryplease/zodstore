@@ -25,6 +25,7 @@ import type {
   IndexInput,
   QueryOptions,
   SqlParameter,
+  UpdatePatch,
   Where,
 } from "./types.ts";
 
@@ -125,7 +126,7 @@ export interface CollectionOptions {
  * read and write. `TInput` is the pre-parse input shape (defaults optional);
  * `TDocument` is the post-parse shape every read returns (defaults applied).
  */
-export interface Collection<TInput, TDocument> {
+export interface Collection<TInput, TDocument, TPatch = Partial<TInput>> {
   /** The table name backing this collection. */
   readonly name: string;
   /** The document field used as the primary key. */
@@ -176,7 +177,8 @@ export interface Collection<TInput, TDocument> {
    * member of `profile`. A `z.record()`, a `.passthrough()` or `.catchall()`
    * object, a union and an intersection are replaced wholesale, so a patch can
    * remove one of their keys. An array is replaced wholesale too, and any other
-   * value replaces the stored one.
+   * value replaces the stored one. The patch type (`UpdatePatch`) follows the
+   * same rule, so a nested patch may leave out a closed object's `ref()` member.
    *
    * A key whose value is `undefined` is **not supplied**, at every depth, and
    * leaves the stored value untouched, so building a patch from optional inputs
@@ -190,7 +192,7 @@ export interface Collection<TInput, TDocument> {
    * to clear a field that declares no default, because such a field rests at
    * `undefined` and there is no value to name.
    */
-  update(id: string, patch: Partial<TInput>): TDocument | null;
+  update(id: string, patch: TPatch): TDocument | null;
   /**
    * Replace an existing document wholesale. Returns the new document, or `null`
    * if the id does not exist. The new document's id must match `id`.
@@ -1433,6 +1435,28 @@ function fillMissingKey(
 }
 
 /**
+ * One key the backfill adds to a stored document: the JSON path it goes at and
+ * the JSON text of the value.
+ */
+interface InsertedKey {
+  readonly jsonPath: string;
+  readonly valueText: string;
+}
+
+/**
+ * Add keys to a stored JSON text and return the new text, or `null` when SQLite
+ * does not accept the text as JSON. The backfill gets this from SQLite's
+ * `json_insert` (`backfillDeclaredDefaults`), so every key and value the text
+ * already holds stays as stored.
+ *
+ * `null` covers a text `JSON.parse` reads and SQLite refuses, such as one nested
+ * deeper than SQLite's limit of 1,000 levels. The batch read filters those out
+ * with `json_valid`, but a row changed before the write lock is re-read without
+ * that filter, and `json_insert` throws on such a text.
+ */
+type InsertKeys = (text: string, keys: readonly InsertedKey[]) => string | null;
+
+/**
  * The stored text of one row with its missing defaults written in, or `null`
  * when the row is left as it is.
  *
@@ -1442,11 +1466,18 @@ function fillMissingKey(
  * gate's round-trip rule applied to the written keys: a `z.date()` default
  * serialises to a string that `z.date()` rejects, and writing it would turn a
  * readable row into an unreadable one.
+ *
+ * `JSON.parse` decides which keys are missing and what the schema fills them
+ * with, but the new text comes from `insertKeys` over the stored text (#22).
+ * Re-serialising the parsed document instead would round every integer above
+ * 2^53 and keep only the last of two duplicate keys, in a row no caller wrote
+ * to. The round-trip check reads that new text, which is the text written.
  */
 function backfillDocument(
   text: string,
   schema: z.ZodType,
   paths: readonly BackfillPath[],
+  insertKeys: InsertKeys,
 ): string | null {
   let stored: unknown;
   try {
@@ -1464,7 +1495,18 @@ function backfillDocument(
   }
   if (filled.length === 0) return null;
 
-  const backfilledText = JSON.stringify(stored);
+  const backfilledText = insertKeys(
+    text,
+    filled.map((path) => ({
+      jsonPath: path.jsonPath,
+      valueText: JSON.stringify(readPathValue(stored, path.segments)),
+    })),
+  );
+  // `json_insert` follows the first of two duplicate keys and `JSON.parse` the
+  // last, so a key missing under the last one can be present to SQLite, which
+  // then adds nothing. Writing that unchanged text would take the write lock
+  // for no change, and the row would match the candidate query on every open.
+  if (backfilledText === null || backfilledText === text) return null;
   const reread = schema.safeParse(JSON.parse(backfilledText));
   if (!reread.success) return null;
   for (const path of filled) {
@@ -1486,12 +1528,22 @@ function backfillDocument(
  * `CASE` keeps `json_type` away from a row whose JSON is malformed, where it
  * would raise an error instead of answering.
  *
- * A probe outside any transaction runs first, so an open that finds nothing to
- * fill takes no write lock. Otherwise the rows are read by keyset on `id` in
- * batches of `BACKFILL_BATCH_SIZE`, and each batch is read and rewritten inside
- * its own `BEGIN IMMEDIATE` transaction: the read and the write see the same
- * rows, and no single transaction holds the write lock for the whole table.
- * Inside an outer transaction, bun:sqlite runs each batch as a savepoint.
+ * The rows are read by keyset on `id` in batches of `BACKFILL_BATCH_SIZE`,
+ * outside any transaction, and each row's new text is worked out from that
+ * read. Only a batch that holds a row to rewrite takes the write lock (#21): it
+ * runs one `BEGIN IMMEDIATE` transaction that reads each of those rows again and
+ * writes it. A row whose text changed since the unlocked read is worked out
+ * again from the text read under the lock, so the write never rests on a stale
+ * read, and a row deleted meanwhile is skipped. An open whose candidate rows
+ * hold nothing to write — a parent stored as `null`, a row that does not parse,
+ * a default that does not read back — therefore takes no write lock, however
+ * often it runs. No single transaction holds the write lock for the whole
+ * table. Inside an outer transaction, bun:sqlite runs each write as a savepoint.
+ *
+ * The new text comes from `json_insert`, with each path and value bound as a
+ * parameter (#22). SQLite keeps the stored text of every other key and value,
+ * so an integer above 2^53 and a duplicate key stay as they were stored. The
+ * statement text varies only with how many keys one row gets.
  */
 function backfillDeclaredDefaults(
   database: Database,
@@ -1505,37 +1557,55 @@ function backfillDeclaredDefaults(
     `CASE WHEN json_valid(doc) THEN ` +
     `(${paths.map(() => "json_type(doc, ?) IS NULL").join(" OR ")}) ELSE 0 END`;
 
-  const probe = database
-    .query(`SELECT 1 AS found FROM ${quotedTable} WHERE ${lacksAKey} LIMIT 1`)
-    .get(...jsonPaths);
-  if (probe === null) return;
-
   const firstBatchStatement = database.query(
     `SELECT id, doc FROM ${quotedTable} WHERE ${lacksAKey} ORDER BY id LIMIT ?`,
   );
   const nextBatchStatement = database.query(
     `SELECT id, doc FROM ${quotedTable} WHERE id > ? AND ${lacksAKey} ORDER BY id LIMIT ?`,
   );
+  const selectDocumentStatement = database.query(`SELECT doc FROM ${quotedTable} WHERE id = ?`);
   const updateStatement = database.query(`UPDATE ${quotedTable} SET doc = ? WHERE id = ?`);
 
-  const runBatch = database.transaction((afterId: string | null) => {
+  const insertKeys: InsertKeys = (text, keys) => {
+    const pairs = keys.map(() => "?, json(?)").join(", ");
+    const row = database
+      .query(`SELECT CASE WHEN json_valid(?) THEN json_insert(?, ${pairs}) END AS doc`)
+      .get(text, text, ...keys.flatMap((key) => [key.jsonPath, key.valueText])) as {
+      doc: string | null;
+    };
+    return row.doc;
+  };
+
+  type PlannedRewrite = { id: string; readText: string; backfilledText: string };
+  const writeRewrites = database.transaction((rewrites: readonly PlannedRewrite[]) => {
+    for (const rewrite of rewrites) {
+      const current = selectDocumentStatement.get(rewrite.id) as { doc: string } | null;
+      if (current === null) continue;
+      const backfilledText =
+        current.doc === rewrite.readText
+          ? rewrite.backfilledText
+          : backfillDocument(current.doc, schema, paths, insertKeys);
+      if (backfilledText !== null) updateStatement.run(backfilledText, rewrite.id);
+    }
+  }).immediate;
+
+  let afterId: string | null = null;
+  for (;;) {
     const rows = (
       afterId === null
         ? firstBatchStatement.all(...jsonPaths, BACKFILL_BATCH_SIZE)
         : nextBatchStatement.all(afterId, ...jsonPaths, BACKFILL_BATCH_SIZE)
     ) as Array<{ id: string; doc: string }>;
+    const rewrites: PlannedRewrite[] = [];
     for (const row of rows) {
-      const backfilledText = backfillDocument(row.doc, schema, paths);
-      if (backfilledText !== null) updateStatement.run(backfilledText, row.id);
+      const backfilledText = backfillDocument(row.doc, schema, paths, insertKeys);
+      if (backfilledText !== null) {
+        rewrites.push({ id: row.id, readText: row.doc, backfilledText });
+      }
     }
-    return { rowsRead: rows.length, lastId: rows[rows.length - 1]?.id ?? null };
-  }).immediate;
-
-  let afterId: string | null = null;
-  for (;;) {
-    const batch = runBatch(afterId);
-    if (batch.rowsRead < BACKFILL_BATCH_SIZE) return;
-    afterId = batch.lastId;
+    if (rewrites.length > 0) writeRewrites(rewrites);
+    if (rows.length < BACKFILL_BATCH_SIZE) return;
+    afterId = rows[rows.length - 1]?.id ?? null;
   }
 }
 
@@ -1588,7 +1658,7 @@ export function createCollection<TSchema extends z.ZodType>(
   name: string,
   schema: TSchema,
   options: CollectionOptions = {},
-): Collection<z.input<TSchema>, z.output<TSchema>> {
+): Collection<z.input<TSchema>, z.output<TSchema>, UpdatePatch<TSchema>> {
   return createQualifiedCollection(database, MAIN_DATABASE_NAME, name, schema, options);
 }
 
@@ -1609,7 +1679,7 @@ export function createQualifiedCollection<TSchema extends z.ZodType>(
   name: string,
   schema: TSchema,
   options: CollectionOptions = {},
-): Collection<z.input<TSchema>, z.output<TSchema>> {
+): Collection<z.input<TSchema>, z.output<TSchema>, UpdatePatch<TSchema>> {
   // Resolving the options is the whole validation phase, and it is a separate
   // call so the ordering holds structurally rather than by line order (F045,
   // #8): the body below never sees `options`, so an option added later is
@@ -1669,7 +1739,7 @@ function openResolvedCollection<TSchema extends z.ZodType>(
   name: string,
   schema: TSchema,
   resolvedOptions: ResolvedCollectionOptions,
-): Collection<z.input<TSchema>, z.output<TSchema>> {
+): Collection<z.input<TSchema>, z.output<TSchema>, UpdatePatch<TSchema>> {
   type TInput = z.input<TSchema>;
   type TDocument = z.output<TSchema>;
 
@@ -2116,7 +2186,7 @@ function openResolvedCollection<TSchema extends z.ZodType>(
   const documentReading = readObjectShape(schema);
   const documentShape = documentReading.kind === "declared" ? documentReading.shape : undefined;
   const runUpdate = database.transaction(
-    (id: string, patch: Partial<TInput>): TDocument | null => {
+    (id: string, patch: UpdatePatch<TSchema>): TDocument | null => {
       const row = getStatement.get(id) as { doc: string } | null;
       if (row === null) return null;
       // The patch merges into the *stored* document, not into the parsed output

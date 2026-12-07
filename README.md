@@ -550,6 +550,9 @@ for you to write. The backfill only adds missing keys:
 
 - An existing value is never overwritten, a stored `null` included.
 - A key the new schema no longer declares is never removed.
+- Every other key and value keeps its stored text. SQLite's `json_insert` adds the missing
+  key to the stored JSON, so an integer above 2^53 and a duplicate key in a row written
+  outside zodstore stay exactly as they were.
 - A parent stored as `null` stays `null`; no default is written into or below it.
 - A row that does not parse under the current schema, or whose JSON is malformed, is left
   unchanged. `validate()` lists those rows.
@@ -561,12 +564,13 @@ for you to write. The backfill only adds missing keys:
 
 What that costs and changes:
 
-- **The write lock.** An open probes for rows that lack a declared key without taking a
-  lock. When it finds some, it reads and rewrites them by `id` in batches of 1,000, each in
-  its own `BEGIN IMMEDIATE` transaction, so the open waits for the write lock once per
-  batch and fails after `busyTimeoutMs` like any other write. A row the backfill leaves
-  unchanged (the cases listed above) still lacks the key, so every open on a new
-  connection finds it and takes the lock again.
+- **The write lock.** An open reads the rows that lack a declared key by `id` in batches of
+  1,000, without taking a lock, and works out each row's new text. Only a batch that holds
+  a row to rewrite takes the write lock, in its own `BEGIN IMMEDIATE` transaction that
+  reads those rows again and writes them. So the open waits for the write lock once per
+  batch with something to write, and fails after `busyTimeoutMs` like any other write. A
+  row the backfill leaves unchanged (the cases listed above) still lacks the key, and every
+  open on a new connection reads it again, but such a row takes no write lock.
 - **A function default is fixed once per row.** `.default(() => crypto.randomUUID())` or
   `.default(() => new Date())` is called once for each row the backfill fills, and every
   later read returns that stored value. Before the backfill, every read of such a row
@@ -781,9 +785,17 @@ profiles.update("u1", { profile: { name: form.name, bio: form.bio } });  // form
 // → profile.bio keeps whatever was stored, even when form.bio is undefined
 ```
 
-The merged document still goes through `schema.parse`. The patch's type is
-`Partial<TInput>`, which is partial at the top level only, so a nested object in a patch
-still has to carry any defaultless `ref()` member its schema declares.
+The merged document still goes through `schema.parse`. The patch's type, exported as
+`UpdatePatch<typeof Schema>`, follows the same rule: a field the schema declares as a
+closed object takes a nested patch that may leave out any member, a defaultless `ref()`
+member included, because the merge keeps the stored value. A field `update` replaces
+wholesale (a record, a `.passthrough()` or `.catchall()` object, a union, an intersection,
+an array) still takes a complete value:
+
+```ts
+// profile: z.object({ name: …default(""), teamId: ref("team") }).default(…)
+users.update("u1", { profile: { name: "renamed" } });  // compiles; teamId keeps its stored value
+```
 
 To *clear* a field, name the value you want it cleared to — `{ nickname: null }` on a
 nullable field, or the empty value the schema takes. This matters because every
