@@ -1,6 +1,6 @@
 {
   "name": "@binaryplease/zodstore",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "type": "module",
   "description": "Native SQLite + Zod document-store library for Bun",
   "keywords": [
